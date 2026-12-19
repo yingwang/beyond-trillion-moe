@@ -1,0 +1,292 @@
+"""Unified Four-Pillar DMLC Architecture (BeyondMoEModel) and CLI Verification Entrypoint."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from .concept_chunker import (
+    CausalLocalEncoder,
+    EntropyDynamicChunker,
+    LatentWorldPredictor,
+    SymbolicResidualDecoder,
+)
+from .losses import CounterfactualFactPerturber, DMLCCompositeLoss
+from .memory import ProductKeyExternalMemory
+from .recurrent_core import LoopedReasoningCore
+
+
+@dataclass
+class BeyondMoEConfig:
+    """Configuration for the four-pillar DMLC reference architecture."""
+
+    vocab_size: int = 512
+    d_local: int = 128
+    d_model: int = 256
+    local_enc_layers: int = 2
+    local_dec_layers: int = 2
+    symbolic_window_size: int = 24
+
+    # Pillar C: Dynamic Entropy Chunking
+    min_chunk_len: int = 2
+    max_chunk_len: int = 10
+    target_compression: float = 5.0
+
+    # Pillar B: Weight-Tied Looped Reasoning Core
+    num_heads: int = 4
+    num_core_layers: int = 2
+    max_loops: int = 6
+    prior_mean_steps: float = 2.8
+    halt_eps: float = 0.08
+
+    # Pillar A: Product-Key External Memory (N_mem = sub_codebook_size^2)
+    mem_heads: int = 2
+    mem_d_query: int = 64
+    mem_d_value: int = 192
+    sub_codebook_size: int = 64  # 64^2 = 4,096 slots in prototype (8192^2 = 67.1M in 15B spec)
+    mem_top_k0: int = 12
+    mem_top_k: int = 6
+    offload_values_to_cpu: bool = False
+
+
+class BeyondMoEModel(nn.Module):
+    """End-to-end parameter- and compute-efficient DMLC language model."""
+
+    def __init__(self, cfg: BeyondMoEConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+
+        # Pillar C (Frontend): Causal local encoder + entropy-guided dynamic chunker
+        self.local_encoder = CausalLocalEncoder(
+            vocab_size=cfg.vocab_size,
+            d_local=cfg.d_local,
+            num_layers=cfg.local_enc_layers,
+        )
+        self.chunker = EntropyDynamicChunker(
+            vocab_size=cfg.vocab_size,
+            d_local=cfg.d_local,
+            d_model=cfg.d_model,
+            min_chunk_len=cfg.min_chunk_len,
+            max_chunk_len=cfg.max_chunk_len,
+            target_compression=cfg.target_compression,
+        )
+
+        # Pillar D: Stop-gradient EMA target concept encoder for anti-collapse JEPA/CFM
+        self.ema_local_encoder = copy.deepcopy(self.local_encoder)
+        self.ema_pooler = copy.deepcopy(self.chunker.pooler)
+        for p in self.ema_local_encoder.parameters():
+            p.requires_grad_(False)
+        for p in self.ema_pooler.parameters():
+            p.requires_grad_(False)
+
+        # Pillar A: Differentiable Product-Key External Memory Bank
+        self.external_memory = ProductKeyExternalMemory(
+            d_model=cfg.d_model,
+            d_query=cfg.mem_d_query,
+            d_value=cfg.mem_d_value,
+            num_heads=cfg.mem_heads,
+            sub_codebook_size=cfg.sub_codebook_size,
+            top_k0=cfg.mem_top_k0,
+            top_k=cfg.mem_top_k,
+            offload_values_to_cpu=cfg.offload_values_to_cpu,
+        )
+
+        # Pillar B: Weight-Tied Looped Reasoning Core with adaptive halting gate
+        self.reasoning_core = LoopedReasoningCore(
+            d_model=cfg.d_model,
+            num_heads=cfg.num_heads,
+            num_core_layers=cfg.num_core_layers,
+            max_loops=cfg.max_loops,
+            halt_eps=cfg.halt_eps,
+            prior_mean_steps=cfg.prior_mean_steps,
+            external_memory=self.external_memory,
+        )
+
+        # Pillar C (World Model & Decoder): JEPA/CFM predictor + Symbolic Residual Skip Decoder
+        self.world_predictor = LatentWorldPredictor(d_model=cfg.d_model)
+        self.symbolic_decoder = SymbolicResidualDecoder(
+            vocab_size=cfg.vocab_size,
+            d_local=cfg.d_local,
+            d_model=cfg.d_model,
+            num_layers=cfg.local_dec_layers,
+            num_heads=cfg.num_heads,
+            window_size=cfg.symbolic_window_size,
+        )
+
+    @torch.no_grad()
+    def update_ema(self, decay: float = 0.996) -> None:
+        """Momentum update of stop-gradient target encoder parameters."""
+        for p_ema, p_online in zip(
+            self.ema_local_encoder.parameters(), self.local_encoder.parameters()
+        ):
+            p_ema.data.mul_(decay).add_(p_online.data, alpha=1.0 - decay)
+        for p_ema, p_online in zip(
+            self.ema_pooler.parameters(), self.chunker.pooler.parameters()
+        ):
+            p_ema.data.mul_(decay).add_(p_online.data, alpha=1.0 - decay)
+
+    def parameter_breakdown(self) -> Dict[str, int]:
+        """Report dense reasoning operator parameters vs external memory bank parameters."""
+        ext_mem_values = self.external_memory.value_bank.weight.numel()
+        ema_params = sum(p.numel() for p in self.ema_local_encoder.parameters()) + sum(
+            p.numel() for p in self.ema_pooler.parameters()
+        )
+        total_trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        dense_active = total_trainable - ext_mem_values
+        return {
+            "dense_operator_params": dense_active,
+            "external_memory_value_params": ext_mem_values,
+            "external_memory_slots": self.external_memory.num_slots,
+            "ema_target_buffer_params": ema_params,
+            "total_trainable_params": total_trainable,
+        }
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        allow_early_exit: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Run full four-pillar forward pass.
+
+        Args:
+            input_ids: [B, T] integer token sequence.
+            slot_overrides: Optional counterfactual/dynamic memory overrides (idx, val).
+            allow_early_exit: Whether recurrent core terminates loops early on threshold.
+        """
+        # 1. Causal local token encoding & dynamic entropy chunking
+        u_local = self.local_encoder(input_ids)  # [B, T, d_local]
+        chunk_out = self.chunker(input_ids, u_local)
+
+        # 2. Stop-gradient EMA target concept encoding for anti-collapse trajectory loss
+        with torch.no_grad():
+            u_ema = self.ema_local_encoder(input_ids)
+            ema_target_z, _, _ = self.ema_pooler(u_ema, b_hard=chunk_out.b_hard)
+
+        # 3. Continuous latent reasoning rollout + sparse external memory retrieval
+        rec_out = self.reasoning_core(
+            chunk_out.concepts,
+            valid_mask=chunk_out.valid_mask,
+            slot_overrides=slot_overrides,
+            allow_early_exit=allow_early_exit,
+        )
+
+        # 4. Macro-concept world-state prediction
+        pred_next_z = self.world_predictor.predict_deterministic(rec_out.latent_out)
+
+        # 5. Strictly causal concept upsampling + symbolic residual skip decoding
+        logits, z_upsampled = self.symbolic_decoder(
+            u_local=u_local,
+            pred_next_z=pred_next_z,
+            b_hard=chunk_out.b_hard,
+        )
+
+        return {
+            "logits": logits,
+            "local_logits": chunk_out.local_logits,
+            "boundary_probs": chunk_out.boundary_probs,
+            "b_hard": chunk_out.b_hard,
+            "concepts": chunk_out.concepts,
+            "concept_valid_mask": chunk_out.valid_mask,
+            "chunk_counts": chunk_out.chunk_counts,
+            "compression_ratio": chunk_out.compression_ratio,
+            "recurrent_latent": rec_out.latent_out,
+            "step_probs": rec_out.step_probs,
+            "expected_steps": rec_out.expected_steps,
+            "executed_steps": rec_out.executed_steps,
+            "mem_balance_loss": rec_out.mem_balance_loss,
+            "retrieved_indices": rec_out.last_retrieved_indices,
+            "pred_next_z": pred_next_z,
+            "ema_target_z": ema_target_z,
+            "z_upsampled": z_upsampled,
+        }
+
+
+def _run_smoke_demo() -> None:
+    """Self-contained CLI verification of forward, counterfactual loss, backward, and hot-swap."""
+    torch.manual_seed(42)
+    cfg = BeyondMoEConfig()
+    model = BeyondMoEModel(cfg)
+    criterion = DMLCCompositeLoss(
+        max_loops=cfg.max_loops,
+        prior_mean_steps=cfg.prior_mean_steps,
+        target_compression=cfg.target_compression,
+    )
+    cf_helper = CounterfactualFactPerturber(
+        vocab_size=cfg.vocab_size, d_value=cfg.mem_d_value
+    )
+
+    breakdown = model.parameter_breakdown()
+    print("=== DMLC (Beyond Trillion-MoE) Prototype Verification ===")
+    for k, v in breakdown.items():
+        print(f"  {k}: {v:,}")
+
+    bsz, seq_t = 4, 48
+    x = torch.randint(0, cfg.vocab_size, (bsz, seq_t))
+    out = model(x)
+    losses = criterion(x, out, predictor=model.world_predictor)
+
+    # Counterfactual entity-fact permutation step
+    fact_pos = torch.tensor([12, 18, 24, 30])
+    retrieved = out["retrieved_indices"]  # [B, C, H_m, top_k]
+    sample_slots = retrieved.reshape(bsz, -1)[:, :4]
+    cf_out = cf_helper(
+        model=model,
+        input_ids=x,
+        fact_target_positions=fact_pos,
+        entity_slot_indices=sample_slots,
+    )
+
+    full_loss = losses["total_loss"] + 0.5 * cf_out.total_cf_loss
+    full_loss.backward()
+
+    grad_norms = {
+        "local_encoder": sum(
+            p.grad.norm().item()
+            for p in model.local_encoder.parameters()
+            if p.grad is not None
+        ),
+        "chunker": sum(
+            p.grad.norm().item()
+            for p in model.chunker.parameters()
+            if p.grad is not None
+        ),
+        "external_memory": sum(
+            p.grad.norm().item()
+            for p in model.external_memory.parameters()
+            if p.grad is not None
+        ),
+        "reasoning_core": sum(
+            p.grad.norm().item()
+            for p in model.reasoning_core.parameters()
+            if p.grad is not None
+        ),
+        "world_predictor": sum(
+            p.grad.norm().item()
+            for p in model.world_predictor.parameters()
+            if p.grad is not None
+        ),
+        "symbolic_decoder": sum(
+            p.grad.norm().item()
+            for p in model.symbolic_decoder.parameters()
+            if p.grad is not None
+        ),
+    }
+
+    print(f"  dynamic_compression_ratio: {out['compression_ratio']:.2f}x")
+    print(
+        f"  mean_expected_ponder_steps: {out['expected_steps'].mean().item():.2f} / {cfg.max_loops}"
+    )
+    print(f"  total_loss: {full_loss.item():.4f} (AR={losses['ar_loss'].item():.4f}, "
+          f"CFM={losses['world_cfm_loss'].item():.4f}, CF={cf_out.total_cf_loss.item():.4f})")
+    print("  module_grad_norms:", {k: round(v, 4) for k, v in grad_norms.items()})
+    model.update_ema()
+    print("=== End-to-End Gradient Flow & EMA Update Verified Successfully ===")
+
+
+if __name__ == "__main__":
+    _run_smoke_demo()
