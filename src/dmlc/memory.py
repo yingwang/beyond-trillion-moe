@@ -18,6 +18,32 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _cap_rms_last_dim(
+    x: torch.Tensor, max_rms: float = 3.0, eps: float = 1e-6
+) -> torch.Tensor:
+    """Project vectors onto the ball {v : RMS(v) <= max_rms} in float32."""
+    x_f = x.float()
+    gain = (
+        max_rms * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    ).clamp_max(1.0)
+    return (x_f * gain).to(x.dtype)
+
+
+def _soft_rms_normalize_last_dim(
+    x: torch.Tensor, min_rms: float = 0.20, eps: float = 1e-6
+) -> torch.Tensor:
+    """Normalize vectors by max(RMS(x), min_rms) in float32.
+
+    Projects active fact embeddings (RMS >= min_rms) onto unit RMS so no single
+    attribute norm dominates across training steps, while avoiding 50x noise
+    amplification on near-zero uninitialized background slots (std=0.02).
+    """
+    x_f = x.float()
+    max_gain = 1.0 / max(min_rms, 1e-4)
+    gain = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps).clamp_max(max_gain)
+    return (x_f * gain).to(x.dtype)
+
+
 @dataclass
 class MemoryOutput:
     """Outputs and diagnostics from ProductKeyExternalMemory."""
@@ -29,6 +55,7 @@ class MemoryOutput:
     addressing_loss: Optional[torch.Tensor] = None  # factorized sub-key NLL for target slots
     natural_hit_mask: Optional[torch.Tensor] = None  # [B_orig, S_ov] pre-override natural hits
     active_queries: int = 0  # actual valid concept queries executed
+    eligible_addressing_queries: int = 0  # causal pre-answer query-target pairs evaluated
 
 
 class EntitySlotRegistry:
@@ -133,7 +160,7 @@ class ProductKeyExternalMemory(nn.Module):
         sub_codebook_size: int = 64,
         top_k0: int = 16,
         top_k: int = 8,
-        temperature: float = 0.5,
+        temperature: float = 0.35,
         offload_values_to_cpu: bool = False,
         sparse: bool = False,
         approximate_topk: bool = False,
@@ -176,13 +203,13 @@ class ProductKeyExternalMemory(nn.Module):
         self.q_norm_1 = nn.LayerNorm(self.d_sub, elementwise_affine=False)
         self.q_norm_2 = nn.LayerNorm(self.d_sub, elementwise_affine=False)
 
-        # Compact HBM-resident sub-key codebooks: O(sqrt(N_mem)) parameters
-        scale = 1.0 / math.sqrt(self.d_sub)
+        # Compact HBM-resident sub-key codebooks: O(sqrt(N_mem)) parameters (unit-RMS init
+        # paired with LayerNorm sub-queries so <q, k> / sqrt(d_sub) has unit initial variance)
         self.sub_keys_1 = nn.Parameter(
-            torch.randn(num_heads, sub_codebook_size, self.d_sub) * scale
+            torch.randn(num_heads, sub_codebook_size, self.d_sub)
         )
         self.sub_keys_2 = nn.Parameter(
-            torch.randn(num_heads, sub_codebook_size, self.d_sub) * scale
+            torch.randn(num_heads, sub_codebook_size, self.d_sub)
         )
 
         # External value bank (N_mem = M^2 slots); pinned to CPU when offload_values_to_cpu=True
@@ -195,7 +222,7 @@ class ProductKeyExternalMemory(nn.Module):
 
         # Gated write-back projection into the reasoning backbone residual stream
         self.out_proj = nn.Linear(d_value, d_model, bias=False)
-        self.gate_alpha = nn.Parameter(torch.tensor(0.25))
+        self.gate_alpha = nn.Parameter(torch.tensor(0.5))
 
     def _apply(self, fn, *args, **kwargs):  # type: ignore[no-untyped-def]
         """Keep value_bank resident on host CPU across model.to(device) migrations."""
@@ -290,11 +317,14 @@ class ProductKeyExternalMemory(nn.Module):
             )
         else:
             fetched = self.value_bank(flat_indices).to(dtype=dtype)
+        fetched = _soft_rms_normalize_last_dim(fetched)
 
         if slot_overrides is not None:
             ov_idx, ov_val = slot_overrides  # [B_orig, S_ov], [B_orig, S_ov, d_v]
             q_ov_idx = ov_idx.index_select(0, batch_row_ids)  # [N_valid, S_ov]
-            q_ov_val = ov_val.index_select(0, batch_row_ids).to(dtype=dtype)  # [N_valid, S_ov, d_v]
+            q_ov_val = _soft_rms_normalize_last_dim(
+                ov_val.index_select(0, batch_row_ids).to(dtype=dtype)
+            )  # [N_valid, S_ov, d_v]
 
             matches = flat_indices.unsqueeze(-1) == q_ov_idx[:, None, None, :]  # [N, H, K, S_ov]
             any_match = matches.any(dim=-1, keepdim=True)
@@ -312,27 +342,31 @@ class ProductKeyExternalMemory(nn.Module):
         nat_indices: torch.Tensor,
         batch_row_ids: torch.Tensor,
         target_slots: torch.Tensor,
+        query_target_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Compute exact O(sqrt(N_mem)) factorized addressing NLL and natural hit mask.
 
         Args:
-            scores_1: [N_valid, H_m, M] first sub-key inner products.
-            scores_2: [N_valid, H_m, M] second sub-key inner products.
+            scores_1: [N_valid, H_m, M] first sub-key inner products (float32).
+            scores_2: [N_valid, H_m, M] second sub-key inner products (float32).
             nat_indices: [N_valid, H_m, K] unassisted natural top-k retrieved indices.
             batch_row_ids: [N_valid] batch index in [0, B_orig - 1] for each valid query.
             target_slots: [B_orig, S_ov] target global slot indices.
+            query_target_mask: Optional [N_valid, S_ov] causal pre-answer eligibility mask.
         Returns:
-            addressing_loss: scalar non-negative mixture NLL over valid queries & heads.
+            addressing_loss: scalar non-negative factorized NLL over eligible queries & heads.
             natural_hit_mask: [B_orig, S_ov] boolean mask of pre-override natural hits.
         """
         num_valid = scores_1.size(0)
         orig_bsz, num_ov = target_slots.shape
         q_targets = target_slots.index_select(0, batch_row_ids)  # [N_valid, S_ov]
 
-        # 1. Unassisted natural pre-override hit detection
+        # 1. Unassisted natural pre-override hit detection (strictly masked to eligible queries)
         q_hits = (
             nat_indices.unsqueeze(-1) == q_targets[:, None, None, :]
         ).any(dim=2).any(dim=1)  # [N_valid, S_ov]
+        if query_target_mask is not None:
+            q_hits = q_hits & query_target_mask
         hit_counts = torch.zeros(
             orig_bsz, num_ov, dtype=torch.long, device=scores_1.device
         )
@@ -352,13 +386,33 @@ class ProductKeyExternalMemory(nn.Module):
 
         per_batch_nlls: List[torch.Tensor] = []
         for b in range(orig_bsz):
-            mask_b = batch_row_ids == b
-            cnt_b = int(mask_b.sum().item())
-            if cnt_b == 0:
+            base_mask_b = batch_row_ids == b
+            if not bool(base_mask_b.any()):
                 continue
-            lp_b = joint_log_p[mask_b].reshape(cnt_b * self.num_heads, num_ov)
-            nll_b = math.log(cnt_b * self.num_heads) - torch.logsumexp(lp_b, dim=0)
-            per_batch_nlls.append(nll_b.clamp_min(0.0).mean())
+            target_nlls_b: List[torch.Tensor] = []
+            for s in range(num_ov):
+                mask_bs = (
+                    base_mask_b & query_target_mask[:, s]
+                    if query_target_mask is not None
+                    else base_mask_b
+                )
+                cnt_bs = int(mask_bs.sum().item())
+                if cnt_bs == 0:
+                    continue
+                lp_bs = joint_log_p[mask_bs, :, s]  # [cnt_bs, H_m]
+                mix_nll = (
+                    math.log(cnt_bs * self.num_heads)
+                    - torch.logsumexp(lp_bs.reshape(-1), dim=0)
+                ).clamp_min(0.0)
+                if num_ov <= self.num_heads:
+                    per_q_nll = (
+                        math.log(self.num_heads) - torch.logsumexp(lp_bs, dim=-1)
+                    ).clamp_min(0.0)
+                    target_nlls_b.append(0.5 * mix_nll + 0.5 * per_q_nll.mean())
+                else:
+                    target_nlls_b.append(mix_nll)
+            if target_nlls_b:
+                per_batch_nlls.append(torch.stack(target_nlls_b).mean())
 
         if per_batch_nlls:
             addr_loss = torch.stack(per_batch_nlls).mean()
@@ -371,12 +425,14 @@ class ProductKeyExternalMemory(nn.Module):
         hidden_states: torch.Tensor,
         target_slots: torch.Tensor,
         valid_mask: Optional[torch.Tensor] = None,
+        addressing_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Standalone factorized sub-key addressing loss & natural hit mask without value gather."""
         out = self.forward(
             hidden_states,
             valid_mask=valid_mask,
             target_slots=target_slots,
+            addressing_mask=addressing_mask,
         )
         assert out.addressing_loss is not None and out.natural_hit_mask is not None
         return out.addressing_loss, out.natural_hit_mask
@@ -390,6 +446,7 @@ class ProductKeyExternalMemory(nn.Module):
         query_batch_indices: Optional[torch.Tensor] = None,
         include_override_candidates: Optional[bool] = None,
         unpacked_query_layout: Optional[Tuple[int, int, torch.Tensor]] = None,
+        addressing_mask: Optional[torch.Tensor] = None,
     ) -> MemoryOutput:
         """Retrieve top-k sparse external facts in O(sqrt(N_mem)) over valid positions only.
 
@@ -470,14 +527,16 @@ class ProductKeyExternalMemory(nn.Module):
             h_v = flat_h.index_select(0, valid_idx)
             b_v = flat_b.index_select(0, valid_idx)
 
-        # 1. Project and normalize sub-queries per head on valid rows only: [N_valid, H_m, d_sub]
-        q = self.q_proj(h_v).view(num_valid, self.num_heads, 2, self.d_sub)
+        # 1. Project and normalize sub-queries & sub-keys in float32 (AMP safe + bounded scale)
+        q = self.q_proj(h_v).view(num_valid, self.num_heads, 2, self.d_sub).float()
         q1 = self.q_norm_1(q[:, :, 0, :])
         q2 = self.q_norm_2(q[:, :, 1, :])
+        k1 = _cap_rms_last_dim(self.sub_keys_1.float())
+        k2 = _cap_rms_last_dim(self.sub_keys_2.float())
 
-        # 2. Sub-codebook inner products: O(M * d_sub) -> [N_valid, H_m, M]
-        scores_1 = torch.einsum("nhd,hmd->nhm", q1, self.sub_keys_1)
-        scores_2 = torch.einsum("nhd,hmd->nhm", q2, self.sub_keys_2)
+        # 2. Sub-codebook inner products: O(M * d_sub) -> [N_valid, H_m, M] float32
+        scores_1 = torch.einsum("nhd,hmd->nhm", q1, k1)
+        scores_2 = torch.einsum("nhd,hmd->nhm", q2, k2)
 
         # Sub-key utilization balance loss computed strictly over valid queries
         p1 = F.softmax(scores_1 / math.sqrt(self.d_sub), dim=-1)
@@ -504,22 +563,51 @@ class ProductKeyExternalMemory(nn.Module):
         nat_indices = torch.gather(grid_indices, dim=-1, index=best_pos)  # [N_valid, H_m, K]
 
         scale_temp = max(self.temperature, 1e-3) * math.sqrt(self.d_query)
-        nat_weights = F.softmax(best_scores / scale_temp, dim=-1)
+        nat_weights_f32 = F.softmax(best_scores / scale_temp, dim=-1)
+        nat_weights = nat_weights_f32.to(dtype)
 
         addressing_loss: Optional[torch.Tensor] = None
         natural_hit_mask: Optional[torch.Tensor] = None
+        eligible_addr_count = 0
         if eff_targets is not None:
+            num_ov_t = eff_targets.size(1)
+            q_target_mask: Optional[torch.Tensor] = None
+            if addressing_mask is not None:
+                if addressing_mask.dim() == 2:
+                    flat_am = addressing_mask.bool().reshape(bsz * seq_c)
+                    am_v = (
+                        flat_am
+                        if all_valid
+                        else flat_am.index_select(0, valid_idx)  # type: ignore[arg-type]
+                    )
+                    q_target_mask = am_v.unsqueeze(1).expand(num_valid, num_ov_t)
+                elif addressing_mask.dim() == 3:
+                    flat_am3 = addressing_mask.bool().reshape(bsz * seq_c, num_ov_t)
+                    q_target_mask = (
+                        flat_am3
+                        if all_valid
+                        else flat_am3.index_select(0, valid_idx)  # type: ignore[arg-type]
+                    )
+                else:
+                    raise ValueError(
+                        f"addressing_mask must be 2D [B, C] or 3D [B, C, S_ov], got {tuple(addressing_mask.shape)}"
+                    )
+                eligible_addr_count = int(q_target_mask.sum().item())
+            else:
+                eligible_addr_count = num_valid * num_ov_t
+
             addressing_loss, natural_hit_mask = self._compute_factorized_addressing(
                 scores_1=scores_1,
                 scores_2=scores_2,
                 nat_indices=nat_indices,
                 batch_row_ids=b_v,
                 target_slots=eff_targets,
+                query_target_mask=q_target_mask,
             )
 
         # 4. External value gather (with deduplicated candidate union if override training active)
         nat_vals = self._gather_values_flat(
-            nat_indices, b_v, dtype=dtype, slot_overrides=slot_overrides
+            nat_indices, b_v, dtype=torch.float32, slot_overrides=slot_overrides
         )
         do_augment = (
             self.augment_override_candidates
@@ -562,8 +650,7 @@ class ProductKeyExternalMemory(nn.Module):
             all_scores = torch.cat([best_scores, masked_ov_scores], dim=-1)
             all_weights = F.softmax(all_scores / scale_temp, dim=-1)
             q_ov_vals = (
-                ov_val.index_select(0, b_v)
-                .to(dtype=dtype)
+                _soft_rms_normalize_last_dim(ov_val.index_select(0, b_v).float())
                 .unsqueeze(1)
                 .expand(num_valid, self.num_heads, num_ov, self.d_value)
             )
@@ -573,10 +660,13 @@ class ProductKeyExternalMemory(nn.Module):
             ).mean(dim=1)
         else:
             head_readout = torch.einsum(
-                "nhk,nhkd->nhd", nat_weights, nat_vals
+                "nhk,nhkd->nhd", nat_weights_f32, nat_vals
             ).mean(dim=1)
 
-        delta_v = torch.tanh(self.gate_alpha) * self.out_proj(head_readout)
+        proj_out = self.out_proj(head_readout.to(dtype))
+        delta_v = (
+            torch.tanh(self.gate_alpha).to(proj_out.dtype) * proj_out
+        ).to(dtype)
 
         if all_valid:
             out = (h_v + delta_v).view(bsz, seq_c, self.d_model)
@@ -647,4 +737,5 @@ class ProductKeyExternalMemory(nn.Module):
             addressing_loss=addressing_loss,
             natural_hit_mask=natural_hit_mask,
             active_queries=num_valid,
+            eligible_addressing_queries=eligible_addr_count,
         )

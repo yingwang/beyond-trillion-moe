@@ -64,6 +64,72 @@ class CausalLocalEncoder(nn.Module):
         return self.norm(h)
 
 
+def compute_concept_end_positions(b_hard: torch.Tensor) -> torch.Tensor:
+    """Return 0-indexed closure token positions [B, C_max] for all closed concepts (-1 if padded).
+
+    Because local encoding and dynamic boundary detection are strictly causal, concept (b, c)
+    exists in prefix input_ids[b, :t_ans + 1] iff valid_mask[b, c] and 0 <= end_pos[b, c] <= t_ans.
+    """
+    bsz, seq_t = b_hard.shape
+    device = b_hard.device
+    b_bool = b_hard > 0.5
+    b_long = b_bool.long()
+    chunk_counts = b_long.sum(dim=1)  # [B]
+    c_max = int(chunk_counts.max().item()) if (bsz > 0 and seq_t > 0) else 0
+    if seq_t == 0 or c_max == 0:
+        return torch.full((bsz, 1), -1, device=device, dtype=torch.long)
+
+    tok_chunk_id = torch.cumsum(b_long, dim=1) - b_long  # [B, T], equals c at closure token e_c
+    sink_id = torch.full_like(tok_chunk_id, c_max)
+    end_slot = torch.where(b_bool, tok_chunk_id, sink_id)
+    t_indices = (
+        torch.arange(seq_t, device=device, dtype=torch.long)
+        .unsqueeze(0)
+        .expand(bsz, seq_t)
+    )
+    end_buf = torch.zeros(bsz, c_max + 1, device=device, dtype=torch.long)
+    end_buf.scatter_add_(
+        1, end_slot, torch.where(b_bool, t_indices, torch.zeros_like(t_indices))
+    )
+    valid_mask = torch.arange(c_max, device=device).unsqueeze(0) < chunk_counts.unsqueeze(1)
+    return torch.where(
+        valid_mask,
+        end_buf[:, :c_max],
+        torch.full((bsz, c_max), -1, device=device, dtype=torch.long),
+    )
+
+
+def build_pre_answer_concept_mask(
+    concept_end_positions: torch.Tensor,
+    concept_valid_mask: torch.Tensor,
+    fact_target_positions: torch.Tensor,
+) -> torch.Tensor:
+    """Build exact boolean mask of concepts causally closed at or before fact_target_positions.
+
+    Args:
+        concept_end_positions: [B, C_max] 0-indexed token positions where each concept closed.
+        concept_valid_mask: [B, C_max] boolean validity mask for closed concepts.
+        fact_target_positions: [B] or [B, S_ov] 0-indexed token positions t_ans right before
+            the target answer token at t_ans + 1 (corresponding to prefix input_ids[:, :t_ans + 1]).
+    Returns:
+        Boolean mask of shape [B, C_max] (if fact_target_positions is 1D) or [B, C_max, S_ov]
+        (if fact_target_positions is 2D).
+    """
+    base_valid = concept_valid_mask.bool() & (concept_end_positions >= 0)
+    if fact_target_positions.dim() == 1:
+        return base_valid & (
+            concept_end_positions <= fact_target_positions.to(torch.long).unsqueeze(1)
+        )
+    if fact_target_positions.dim() == 2:
+        return base_valid.unsqueeze(-1) & (
+            concept_end_positions.unsqueeze(-1)
+            <= fact_target_positions.to(torch.long).unsqueeze(1)
+        )
+    raise ValueError(
+        f"fact_target_positions must be 1D [B] or 2D [B, S_ov], got shape {tuple(fact_target_positions.shape)}"
+    )
+
+
 class ConceptSpanPooler(nn.Module):
     """Pools variable-length closed token spans [s_c, e_c] into d_model concept vectors.
 
@@ -124,10 +190,12 @@ class ConceptSpanPooler(nn.Module):
         sink_id = torch.full_like(tok_chunk_id, c_max)
         safe_chunk_id = torch.where(tok_in_closed, tok_chunk_id, sink_id)  # [B, T] in 0..c_max
 
-        # Numerically stable O(B * T) segment softmax over closed chunks
-        raw_scores = self.pool_score(u).squeeze(-1)  # [B, T]
+        # Numerically stable O(B * T) segment softmax in float32 (AMP/BF16 safe)
+        raw_scores = self.pool_score(u).squeeze(-1).float()  # [B, T] fp32
         with torch.no_grad():
-            seg_max = torch.full((bsz, c_max + 1), float("-inf"), device=device, dtype=dtype)
+            seg_max = torch.full(
+                (bsz, c_max + 1), float("-inf"), device=device, dtype=torch.float32
+            )
             masked_det = torch.where(
                 tok_in_closed,
                 raw_scores.detach(),
@@ -136,33 +204,46 @@ class ConceptSpanPooler(nn.Module):
             seg_max.scatter_reduce_(
                 1, safe_chunk_id, masked_det, reduce="amax", include_self=True
             )
-            seg_max = torch.where(torch.isfinite(seg_max), seg_max, torch.zeros_like(seg_max))
+            seg_max = torch.where(
+                torch.isfinite(seg_max), seg_max, torch.zeros_like(seg_max)
+            )
 
-        tok_max = torch.gather(seg_max, 1, safe_chunk_id)  # [B, T]
-        exp_scores = torch.exp(raw_scores - tok_max) * tok_in_closed.to(dtype)  # [B, T]
-        seg_sum = torch.zeros(bsz, c_max + 1, device=device, dtype=dtype).scatter_add(
-            1, safe_chunk_id, exp_scores
-        )
+        tok_max = torch.gather(seg_max, 1, safe_chunk_id)  # [B, T] fp32
+        closed_f32 = tok_in_closed.to(torch.float32)
+        exp_scores = torch.exp(raw_scores - tok_max) * closed_f32  # [B, T] fp32
+        seg_sum = torch.zeros(
+            bsz, c_max + 1, device=device, dtype=torch.float32
+        ).scatter_add(1, safe_chunk_id, exp_scores)
         tok_denom = torch.gather(seg_sum, 1, safe_chunk_id).clamp_min(1e-12)
-        tok_weights = exp_scores / tok_denom  # [B, T], exact 0.0 outside closed chunks
+        tok_weights = exp_scores / tok_denom  # [B, T] fp32, exact 0.0 outside closed chunks
 
+        u_f32 = u.float()
         idx_d = safe_chunk_id.unsqueeze(-1).expand(-1, -1, self.d_local)
-        weighted_u = u * tok_weights.unsqueeze(-1)
-        pooled_local = torch.zeros(
-            bsz, c_max + 1, self.d_local, device=device, dtype=dtype
-        ).scatter_add(1, idx_d, weighted_u)[:, :c_max, :]
+        weighted_u = u_f32 * tok_weights.unsqueeze(-1)
+        pooled_local = (
+            torch.zeros(
+                bsz, c_max + 1, self.d_local, device=device, dtype=torch.float32
+            )
+            .scatter_add(1, idx_d, weighted_u)[:, :c_max, :]
+            .to(dtype)
+        )
 
         is_closed_end = b_bool & tok_in_closed
-        end_u = u * is_closed_end.to(dtype).unsqueeze(-1)
-        end_local = torch.zeros(
-            bsz, c_max + 1, self.d_local, device=device, dtype=dtype
-        ).scatter_add(1, idx_d, end_u)[:, :c_max, :]
+        end_f32 = is_closed_end.to(torch.float32)
+        end_u = u_f32 * end_f32.unsqueeze(-1)
+        end_local = (
+            torch.zeros(
+                bsz, c_max + 1, self.d_local, device=device, dtype=torch.float32
+            )
+            .scatter_add(1, idx_d, end_u)[:, :c_max, :]
+            .to(dtype)
+        )
 
         # Straight-through boundary multiplier: forward value is 1.0 on valid chunks,
         # backward passes gradient directly to boundary probability pi_{e_c}.
-        end_st = b_st * is_closed_end.to(dtype)
+        end_st = b_st.float() * end_f32
         st_mult = (
-            torch.zeros(bsz, c_max + 1, device=device, dtype=dtype)
+            torch.zeros(bsz, c_max + 1, device=device, dtype=torch.float32)
             .scatter_add(1, safe_chunk_id, end_st)[:, :c_max]
             .unsqueeze(-1)
         )
@@ -170,8 +251,10 @@ class ConceptSpanPooler(nn.Module):
         c_range = torch.arange(c_max, device=device)
         valid_mask = c_range.unsqueeze(0) < chunk_counts.unsqueeze(1)  # [B, C_max]
 
-        concepts = self.norm(st_mult * self.up_proj(pooled_local) + self.end_proj(end_local))
-        concepts = concepts * valid_mask.to(dtype).unsqueeze(-1)
+        up_out = self.up_proj(pooled_local)
+        end_out = self.end_proj(end_local)
+        concepts = self.norm(st_mult.to(up_out.dtype) * up_out + end_out)
+        concepts = (concepts * valid_mask.to(concepts.dtype).unsqueeze(-1)).to(dtype)
         return concepts, valid_mask, chunk_counts
 
 
@@ -194,6 +277,7 @@ class ChunkingOutput:
     backbone_positions: Optional[torch.Tensor] = None  # [B] valid concept positions run by core
     total_backbone_positions: int = 0  # Total valid concept positions across batch
     effective_compression_ratio: float = 0.0  # Total tokens / (closed chunks + open tail spans)
+    concept_end_positions: Optional[torch.Tensor] = None  # [B, C_max] 0-indexed closure token pos
 
 
 class EntropyDynamicChunker(nn.Module):
@@ -239,14 +323,14 @@ class EntropyDynamicChunker(nn.Module):
         dtype = u.dtype
 
         local_logits = self.local_vocab_head(u)  # [B, T, V]
-        log_probs = F.log_softmax(local_logits, dim=-1)
+        log_probs = F.log_softmax(local_logits.float(), dim=-1)
         probs = log_probs.exp()
 
         # 1. Predictive entropy H(X_{t+1} | x_{<=t}): depends strictly on x_{<=t}
-        pred_entropy = -(probs * log_probs).sum(dim=-1)  # [B, T]
+        pred_entropy = -(probs * log_probs).sum(dim=-1)  # [B, T] fp32
 
         # 2. Realized surprisal I(x_t | x_{<t}): depends strictly on x_{<=t}
-        realized_surp = torch.zeros(bsz, seq_t, device=device, dtype=dtype)
+        realized_surp = torch.zeros(bsz, seq_t, device=device, dtype=torch.float32)
         if seq_t > 1:
             tok_surp = -log_probs[:, :-1, :].gather(
                 dim=-1, index=input_ids[:, 1:].unsqueeze(-1)
@@ -256,15 +340,18 @@ class EntropyDynamicChunker(nn.Module):
         info_signal = (
             self.alpha_entropy * pred_entropy
             + (1.0 - self.alpha_entropy) * realized_surp
-        )  # [B, T]
+        )  # [B, T] fp32
 
-        learned_offset = self.boundary_proj(u).squeeze(-1)  # [B, T]
+        learned_offset = self.boundary_proj(u).squeeze(-1).float()  # [B, T] fp32
 
-        # Strictly causal running z-score + min/max span length state machine
+        # Strictly causal running z-score + min/max span length state machine in fp32
         running_mean = torch.full(
-            (bsz,), math.log(max(self.vocab_size, 2)) * 0.5, device=device, dtype=dtype
+            (bsz,),
+            math.log(max(self.vocab_size, 2)) * 0.5,
+            device=device,
+            dtype=torch.float32,
         )
-        running_var = torch.ones(bsz, device=device, dtype=dtype)
+        running_var = torch.ones(bsz, device=device, dtype=torch.float32)
         cur_span_len = torch.zeros(bsz, device=device, dtype=torch.long)
 
         pi_list = []
@@ -288,7 +375,7 @@ class EntropyDynamicChunker(nn.Module):
             must_close = cur_span_len >= self.max_chunk_len
             close_now = ((pi_t > 0.5) & can_close) | must_close
 
-            b_t = close_now.to(dtype)
+            b_t = close_now.to(torch.float32)
             cur_span_len = torch.where(
                 close_now, torch.zeros_like(cur_span_len), cur_span_len
             )
@@ -300,11 +387,12 @@ class EntropyDynamicChunker(nn.Module):
             boundary_probs = torch.zeros(bsz, 0, device=device, dtype=dtype)
             b_hard = torch.zeros(bsz, 0, device=device, dtype=dtype)
         else:
-            boundary_probs = torch.stack(pi_list, dim=1)  # [B, T]
-            b_hard = torch.stack(b_hard_list, dim=1)  # [B, T]
+            boundary_probs = torch.stack(pi_list, dim=1).to(dtype)  # [B, T]
+            b_hard = torch.stack(b_hard_list, dim=1).to(dtype)  # [B, T]
         b_st = b_hard + boundary_probs - boundary_probs.detach()
 
         concepts, valid_mask, chunk_counts = self.pooler(u, b_hard=b_hard, b_st=b_st)
+        concept_end_positions = compute_concept_end_positions(b_hard)
 
         tail_len = cur_span_len  # [B] exact trailing unclosed tokens after final boundary
         closed_token_counts = seq_t - tail_len  # [B] tokens covered by closed chunks
@@ -342,6 +430,7 @@ class EntropyDynamicChunker(nn.Module):
             backbone_positions=chunk_counts,
             total_backbone_positions=total_closed_chunks,
             effective_compression_ratio=effective_comp,
+            concept_end_positions=concept_end_positions,
         )
 
 

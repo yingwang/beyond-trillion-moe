@@ -8,6 +8,8 @@ from .concept_chunker import (
     ChunkingOutput,
     LatentWorldPredictor,
     SymbolicResidualDecoder,
+    build_pre_answer_concept_mask,
+    compute_concept_end_positions,
 )
 from .losses import (
     ConditionalFlowMatchingLoss,
@@ -16,6 +18,7 @@ from .losses import (
     DMLCCompositeLoss,
     PonderKLRegularizer,
     VICRegLoss,
+    evaluate_pre_answer_hit_rate,
 )
 from .model import BeyondMoEConfig, BeyondMoEModel
 
@@ -30,12 +33,15 @@ __all__ = [
     "ChunkingOutput",
     "LatentWorldPredictor",
     "SymbolicResidualDecoder",
+    "compute_concept_end_positions",
+    "build_pre_answer_concept_mask",
     "VICRegLoss",
     "PonderKLRegularizer",
     "ConditionalFlowMatchingLoss",
     "CounterfactualFactPerturber",
     "CounterfactualLossOutput",
     "DMLCCompositeLoss",
+    "evaluate_pre_answer_hit_rate",
     "BeyondMoEConfig",
     "BeyondMoEModel",
 ]

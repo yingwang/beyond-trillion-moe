@@ -14,8 +14,13 @@ from .concept_chunker import (
     EntropyDynamicChunker,
     LatentWorldPredictor,
     SymbolicResidualDecoder,
+    build_pre_answer_concept_mask,
 )
-from .losses import CounterfactualFactPerturber, DMLCCompositeLoss
+from .losses import (
+    CounterfactualFactPerturber,
+    DMLCCompositeLoss,
+    evaluate_pre_answer_hit_rate,
+)
 from .memory import EntitySlotRegistry, ProductKeyExternalMemory
 from .recurrent_core import LoopedReasoningCore
 
@@ -172,6 +177,9 @@ class BeyondMoEModel(nn.Module):
         slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         allow_early_exit: Optional[bool] = None,
         target_slots: Optional[torch.Tensor] = None,
+        fact_target_positions: Optional[torch.Tensor] = None,
+        use_adaptive_halting: Optional[bool] = None,
+        physical_early_exit: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Run full four-pillar forward pass.
 
@@ -180,10 +188,26 @@ class BeyondMoEModel(nn.Module):
             slot_overrides: Optional counterfactual/dynamic memory overrides (idx, val).
             allow_early_exit: Whether recurrent core terminates loops early on threshold.
             target_slots: Optional [B, S_ov] target slots for factorized addressing loss.
+            fact_target_positions: Optional [B] or [B, S_ov] 0-indexed token positions t_ans
+                predicting the answer token at t_ans + 1. Restricts mem_addressing_loss and
+                natural_hit_rate strictly to concepts causally closed at or before t_ans.
+            use_adaptive_halting: Optional explicit logical halting freeze control.
+            physical_early_exit: Optional explicit physical outer-loop break control.
         """
         # 1. Causal local token encoding & dynamic entropy chunking
         u_local = self.local_encoder(input_ids)  # [B, T, d_local]
         chunk_out = self.chunker(input_ids, u_local)
+
+        pre_answer_concept_mask: Optional[torch.Tensor] = None
+        if (
+            fact_target_positions is not None
+            and chunk_out.concept_end_positions is not None
+        ):
+            pre_answer_concept_mask = build_pre_answer_concept_mask(
+                chunk_out.concept_end_positions,
+                chunk_out.valid_mask,
+                fact_target_positions,
+            )
 
         # 2. Stop-gradient EMA target concept encoding for anti-collapse trajectory loss
         with torch.no_grad():
@@ -197,6 +221,9 @@ class BeyondMoEModel(nn.Module):
             slot_overrides=slot_overrides,
             allow_early_exit=allow_early_exit,
             target_slots=target_slots,
+            addressing_concept_mask=pre_answer_concept_mask,
+            use_adaptive_halting=use_adaptive_halting,
+            physical_early_exit=physical_early_exit,
         )
 
         # 4. Macro-concept world-state prediction
@@ -224,6 +251,8 @@ class BeyondMoEModel(nn.Module):
             "b_ste": chunk_out.b_ste,
             "concepts": chunk_out.concepts,
             "concept_valid_mask": chunk_out.valid_mask,
+            "concept_end_positions": chunk_out.concept_end_positions,
+            "pre_answer_concept_mask": pre_answer_concept_mask,
             "chunk_counts": chunk_out.chunk_counts,
             "closed_token_counts": chunk_out.closed_token_counts,
             "closed_chunk_mean_len": chunk_out.closed_chunk_mean_len,
@@ -244,11 +273,31 @@ class BeyondMoEModel(nn.Module):
             "mem_addressing_loss": rec_out.mem_addressing_loss,
             "mem_natural_hit_mask": nat_hit_mask,
             "natural_hit_rate": nat_hit_rate,
+            "pre_answer_natural_hit_rate": (
+                nat_hit_rate if fact_target_positions is not None else None
+            ),
             "retrieved_indices": rec_out.last_retrieved_indices,
             "pred_next_z": pred_next_z,
             "ema_target_z": ema_target_z,
             "z_upsampled": z_upsampled,
         }
+
+    @torch.no_grad()
+    def evaluate_pre_answer_hit_rate(
+        self,
+        input_ids: torch.Tensor,
+        fact_target_positions: torch.Tensor,
+        target_slots: torch.Tensor,
+        allow_early_exit: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Run clean unassisted pre-answer natural hit evaluation (slot_overrides=None)."""
+        return evaluate_pre_answer_hit_rate(
+            model=self,
+            input_ids=input_ids,
+            fact_target_positions=fact_target_positions,
+            target_slots=target_slots,
+            allow_early_exit=allow_early_exit,
+        )
 
 
 def _run_smoke_demo() -> None:
@@ -274,11 +323,11 @@ def _run_smoke_demo() -> None:
     bsz, seq_t = 4, 48
     x = torch.randint(0, cfg.vocab_size, (bsz, seq_t))
     entity_slots = registry.lookup_from_sequences(x)
-    out = model(x, target_slots=entity_slots)
+    fact_pos = torch.tensor([12, 18, 24, 30])
+    out = model(x, target_slots=entity_slots, fact_target_positions=fact_pos)
     losses = criterion(x, out, predictor=model.world_predictor)
 
     # Counterfactual entity-fact permutation using independent entity-to-slot table
-    fact_pos = torch.tensor([12, 18, 24, 30])
     cf_out = cf_helper(
         model=model,
         input_ids=x,
@@ -334,7 +383,7 @@ def _run_smoke_demo() -> None:
         f"memory_queries={out['memory_query_count']})"
     )
     print(
-        f"  pre_override_natural_hit_rate: {cf_out.natural_hit_rate:.2%} "
+        f"  pre_answer_natural_hit_rate: {cf_out.pre_answer_natural_hit_rate:.2%} "
         f"(valid_cf_pairs={cf_out.valid_pair_count}/{bsz})"
     )
     print(f"  total_loss: {full_loss.item():.4f} (AR={losses['ar_loss'].item():.4f}, "

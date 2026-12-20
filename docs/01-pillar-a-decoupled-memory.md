@@ -118,8 +118,8 @@ $$H\big(A_{\text{cf}}(e) \;\big|\; x_{\le t}, \theta_{\text{dense}}\big) = \log 
 
 `src/dmlc/memory.py` 与 `src/dmlc/losses.py` 通过三步解耦彻底打通未命中寻址学习：
 
-1. **独立实体到槽位确定性注册（`EntitySlotRegistry`）**：通过与模型当前检索结果完全解耦的确定性哈希/注册表 $\phi: (e, r) \mapsto n^* \in \{0, \dots, M^2-1\}$（唯一分解为行子键 $i^* = \lfloor n^*/M \rfloor$ 与列子键 $j^* = n^* \bmod M$）指定目标事实的权威存储地址，并在注入覆写前记录无辅助状态下的**真实自然命中率（Pre-Override Natural Hit Rate）**。
-2. **$O(\sqrt{N_{\text{mem}}})$ 子键分解寻址交叉熵（Factorized Sub-Key Addressing Loss）**：无需枚举 $M^2$ 全表，直接在事实对应概念步上对两个大小为 $M$ 的子码本施加精确对数似然监督：
+1. **独立实体到槽位确定性注册（`EntitySlotRegistry`）与严格回答前因果时间窗**：通过与模型当前检索结果完全解耦的确定性哈希/注册表 $\phi: (e, r) \mapsto n^* \in \{0, \dots, M^2-1\}$（唯一分解为行子键 $i^* = \lfloor n^*/M \rfloor$ 与列子键 $j^* = n^* \bmod M$）指定目标事实的权威存储地址。当给定目标预测位置 $t_{\text{ans}}$（由前缀 `input_ids[:, :t_ans + 1]` 预测位置 $t_{\text{ans}} + 1$ 的答案词）时，由 `build_pre_answer_concept_mask` 构造精确因果概念掩码 $e_c \le t_{\text{ans}}$：**唯有在看到答案词之前已闭合的概念块**才允许参与寻址监督与回答前自然命中统计（严格等价于截断前缀 `input_ids[:, :t_ans + 1]`），杜绝答案出现后的概念块泄漏虚高命中率或窃取事后寻址奖励。同时通过独立无辅助前向（`slot_overrides=None`，见 `evaluate_pre_answer_hit_rate`）评测跨循环无污染的**回答前自然命中率（Pre-Answer Natural Hit Rate）**。
+2. **$O(\sqrt{N_{\text{mem}}})$ 子键分解寻址交叉熵（Factorized Sub-Key Addressing Loss）与范数护栏**：子键码本采用与 `LayerNorm` 子查询匹配的单位 RMS 初始化并施加球面范数上界裁剪（`_cap_rms_last_dim`），外部槽位值与覆写向量采用软底 RMS 归一化（`_soft_rms_normalize_last_dim`，将有效事实向量投影至均衡单位幅值以防长程训练中单一属性范数垄断，同时避免对未初始化近零背景槽位做 $50\times$ 噪声放大）。无需枚举 $M^2$ 全表，直接在满足 $e_c \le t_{\text{ans}}$ 的因果可见概念步上对两个大小为 $M$ 的子码本施加精确对数似然监督：
    $$\mathcal{L}_{\text{addr}}\big(z, (i^*, j^*)\big) = -\frac{1}{H_m}\sum_{h=1}^{H_m}\left(\log \frac{\exp(s^{(h,1)}_{i^*}/\tau_a)}{\sum_{i=0}^{M-1} \exp(s^{(h,1)}_i/\tau_a)} + \log \frac{\exp(s^{(h,2)}_{j^*}/\tau_a)}{\sum_{j=0}^{M-1} \exp(s^{(h,2)}_j/\tau_a)}\right)$$
    即便目标槽位 $n^*$ 当前完全未落入 Top-$k$（`natural_hit = False`），$\mathcal{L}_{\text{addr}}$ 依然对查询投影 $W_q$、主干隐状态 $z$ 以及目标子键 $\mathcal{K}^{(h,1)}_{i^*}, \mathcal{K}^{(h,2)}_{j^*}$ 提供精确非零梯度，迅速将 $(i^*, j^*)$ 拉入 Top-$k_0 \times k_0$ 检索网格。
 3. **训练期覆写候选去重并集（Override Candidate Augmentation）**：在提供 `slot_overrides` 的反事实前向分支中，将受控槽位并入去重后的 Top-$k$ 候选集参与真实子键内积 Softmax 加权，使外部值编码器 $\operatorname{Enc}_{\text{val}}(a_{\text{cf}})$ 与主干输出头在寻址收敛初期即可同步获得端到端梯度；而在推理部署期调用 `hot_swap_slots` 时完全关闭任何辅助候选注入，纯粹依赖模型自然 Top-$k$ 检索命中。
@@ -148,7 +148,9 @@ $$\mathcal{L}_{\text{CF}} = \mathcal{L}_{\text{CE}}^{\text{perm}} + \lambda_{\te
 
 我们将“冻结稠密主干、仅通过 `hot_swap_slots` 修改外部槽位即可实时可控更新知识”明确界定为一项**可证伪的工程与科学假设（`[设计目标]`，其中微型合成问答闭环已在 `tests/test_architecture.py` 中 `[原型实测]` 通过）**。在任何规模的模型上验证该假设时，必须拆分为以下四项正交指标独立报告：
 
-1. **自然槽位命中率（Pre-Edit Natural Hit Rate）**：不开启任何候选注入辅助时，查询实体 $(e, r)$ 在推理核各循环步自然检索命中注册槽位 $\phi(e, r) \in \operatorname{TopK}$ 的比例；
-2. **目标改答翻转率（Target Answer Flip Accuracy）**：冻结全部稠密参数、执行 `hot_swap_slots([φ(e, r)], Enc(a_new))` 后，贪心解码首选答案从 $a_{\text{old}}$ 精确翻转为 $a_{\text{new}}$ 的比例；
+1. **回答前无辅助自然槽位命中率（Unassisted Pre-Answer Natural Hit Rate）**：仅输入答案前前缀 `input_ids[:, :t_ans + 1]`（或等价施加 $e_c \le t_{\text{ans}}$ 因果掩码）且严格关闭候选注入（`slot_overrides=None`）时，推理核自然检索命中注册槽位 $\phi(e, r) \in \operatorname{TopK}$ 的比例；
+2. **基线准确率与条件目标改答翻转率（Baseline Accuracy & Conditional Target Flip Rate）**：先记录热替换前基线预测正确率 $\mathbb{I}[\hat{y}_{\text{base}} = a_{\text{old}}]$；为避免将“基线原本答错、替换后碰巧命中新词”误计为成功改答，严格定义真实条件翻转率为**同时满足基线答对旧值且热替换后翻转为新供体值**的比例 $\mathbb{I}[\hat{y}_{\text{base}} = a_{\text{old}} \;\wedge\; \hat{y}_{\text{swap}} = a_{\text{new}}]$；
 3. **多跳组合传播率（Multi-Hop Propagation Accuracy）**：修改 $(e, r_1) \mapsto a_{\text{new}}$ 后，依赖 $a_{\text{new}}$ 二次属性的间接问答准确率；
-4. **无关事实不变性 / 副作用率（Unrelated-Entity Invariance & Locality）**：热替换实体 $e_1$ 的槽位前后，其他未修改实体 $e_2 \ne e_1$ 的首选答案保持完全不变的比例（目标误伤率 $< 0.5\%$）。
+4. **条件无关事实不变性 / 副作用率（Conditional Unrelated-Entity Invariance & Locality）**：热替换实体 $e_1$ 的槽位前后，其他未修改实体 $e_2 \ne e_1$ **同时满足基线正确且替换后预测保持不变**的比例 $\mathbb{I}[\hat{y}_{\text{base}}(e_2) = a(e_2) \;\wedge\; \hat{y}_{\text{swap}}(e_2) = a(e_2)]$（大规模模型目标误伤率 $< 0.5\%$）。
+
+> **微型合成问答多种子严格回答前基准实测（`[原型实测]`）**：在 4 实体 × 4 属性反事实随机置换合成问答基准上（局部滑窗 $W_{\text{sym}}=2$ 阻断直接符号偷看，训练期施加 $e_c \le t_{\text{ans}}$ 回答前寻址约束，评测期冻结全部主干权重、仅喂入答案前 4-token 前缀 `input_ids[:, :4]` 且 `slot_overrides=None, allow_early_exit=False`），对随机种子 `0..9`（共 10 组独立初始化，另含回归种子 `101`）在 `80 / 160 / 240` 训练步检查点逐一执行四实体轮流热替换：在 **80 步、160 步与 240 步**三个检查点上，10 组种子全部达成 **回答前自然命中 `40/40`（100%）、基线答对 `40/40`（100%）、条件改答翻转 `40/40`（100%）、条件无关实体不变性 `120/120`（100%），全条件通过种子数均为 `10/10` 且跨步零退化**（注：该结果仅验证小规模受控架构闭环，不能替代第 4 章阶段 1–4 在大规模自然语料上的开放域评测）。

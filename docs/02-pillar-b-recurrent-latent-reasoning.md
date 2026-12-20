@@ -40,15 +40,16 @@ flowchart LR
    $$r_c^{(k-1)} = \begin{cases} z_c^{\text{state},(k-1)} + g_k \odot \big(W_{\text{inj}} z_c^{(0)}\big), & a_c^{(k)} = 1 \\[4pt] z_c^{\text{state},(k-1)}, & a_c^{(k)} = 0 \end{cases}$$
    其中 $g_k = \sigma(w_g^\top e_k + b_g)$ 为步依赖注入门。
 2. **步条件化 AdaLN-Zero 共享层组变换与逐层冻结**：令步嵌入 $e_k$ 经两层 MLP 生成各子层调制参数 $(\gamma_{k,l}, \beta_{k,l}, \alpha_{k,l})$。对物理子层 $l = 1, \dots, L_{\text{core}}$，令 $y_0 = r^{(k-1)}$：
-   - 对所有位置构造因果自注意力键值（其中已停机前序位置 $c' < c$ 暴露的恰为其停机时刻锁定的稳态向量 $z_{c'}^{\text{state},(N_{c'})}$），但**残差更新仅写入当前活跃位置 $a_c^{(k)} = 1$**：
+   - 对所有位置构造因果自注意力键值（其中已停机前序位置 $c' < c$ 暴露的恰为其停机时刻锁定的稳态向量 $z_{c'}^{\text{state},(N_{c'})}$），但**残差更新仅写入当前活跃位置 $a_c^{(k)} = 1$**（注：在批级并行模式 `forward` 中，只要当前循环步仍有至少一个未停机概念 $|\mathcal{A}_k| > 0$，共享自注意力与前馈子层仍在当前步按序列宽度 $C$ 执行张量计算；仅外部记忆查询按活跃子集 $|\mathcal{A}_k|$ 稀疏打包，且当整批全部停机 $\mathcal{A}_k = \varnothing$ 时物理跳出外层循环；而在自回归增量模式 `forward_incremental` 中，每个新概念仅以单步长度 `q_len = 1` 投影自身 `(Q, K, V)` 并追加至逐 `(loop_k, layer_l)` 的真 K/V 缓存，对更早轮次已停机的前序概念仅做一次性冻结态 K/V 补齐，彻底消除历史前缀重复投影）：
      $$\tilde{y}_{l,c} = y_{l-1,c} + a_c^{(k)} \cdot \alpha_{k,l}^{\text{attn}} \odot \operatorname{CausalAttn}_\theta\!\Big(\operatorname{AdaRMSNorm}(y_{l-1}; \gamma_{k,l}^{\text{attn}}, \beta_{k,l}^{\text{attn}})\Big)_c$$
    - **活跃位置稀疏打包外部记忆查询（Active-Only Memory Packing）**：在挂载 `ProductKeyExternalMemory` 的中间层 $l_{\text{mem}}$，收集批内所有活跃坐标集合 $\mathcal{A}_k = \{(b, c) \mid a_{b,c}^{(k)} = 1\}$，仅将形状为 $[1, |\mathcal{A}_k|, d]$ 的活跃子集送入 PKM 检索与值表 Gather，再散列写回活跃位置。已停机位置与填充位置既不消耗任何子码本内积算力，也不触发任何主机 DRAM 槽位读取！
    - SwiGLU 前馈子层与输出 `RMSNorm` 同样严格受活跃掩码 $a_c^{(k)}$ 保护：
      $$z_c^{\text{state},(k)} = \begin{cases} y_{L_{\text{core}}, c}, & a_c^{(k)} = 1 \\ z_c^{\text{state},(k-1)}, & a_c^{(k)} = 0 \end{cases}, \qquad \tilde{z}_c^{(k)} = \begin{cases} \operatorname{RMSNorm}_{\text{out}}\big(z_c^{\text{state},(k)}\big), & a_c^{(k)} = 1 \\ \tilde{z}_c^{(k-1)}, & a_c^{(k)} = 0 \end{cases}$$
 
-> **定理 2.1（全序列并行、批早退与逐概念增量推理精确等价定理，`[原型实测]`）**：
+> **定理 2.1（同自适应停机规则下批早退、满轮逻辑冻结与真 K/V 增量推理等价定理，`[原型实测]`）**：
 > 在早期未冻结已停机状态的循环实现中，若前序概念 $c_1$ 在第 1 步即满足 $S_{c_1}^{(1)} < \epsilon_{\text{halt}}$，而后续概念 $c_2 > c_1$ 需要循环 6 步：当批内因为 $c_2$ 未停机而继续运行第 $2\dots 6$ 步时，若 $c_1$ 的状态继续演化，则 $c_2$ 在第 $2\dots 6$ 步通过 `CausalAttn` 读到的是 $c_1$ 停机后继续漂移的未采用状态；而当序列截断至 $c_1$ 单独推理早退、或采用增量缓存解码时，$c_1$ 在第 1 步后即停止更新，导致两种模式下 $z^{\text{out}}$ 出现显著数值偏差。
-> 实施上述**全层停机冻结**后，对任意 $k > N_{c_1}$ 恒有 $z_{c_1}^{\text{state},(k)} \equiv z_{c_1}^{\text{state},(N_{c_1})}$ 且 $p_{c_1}^{(k)} \equiv 0$。因此在（1）关闭早退跑满 $K_{\max}$ 步 `forward(allow_early_exit=False)`、（2）开启批级动态早退 `forward(allow_early_exit=True)`、以及（3）逐概念步缓存历史各循环步冻结状态的 `forward_incremental` 三种执行路径下，所有概念位置的输出潜向量、停机步分布与外部记忆查询轨迹在数学上严格恒等（原型实测冻结探针对照最大绝对误差为 `0.0`，全序列与逐概念增量路径误差 $< 10^{-6}$）。
+> `LoopedReasoningCore` 将**逻辑停机冻结规则**（`use_adaptive_halting`）与**外层物理跳出优化**（`physical_early_exit`）显式解耦。在共享同一自适应停机规则（`use_adaptive_halting=True`）的三条执行路径下——即：（1）**批级物理早退模式** `forward(allow_early_exit=True)`（等价于 `use_adaptive_halting=True, physical_early_exit=True`）、（2）**跑满 $K_{\max}$ 轮的逻辑冻结参考模式** `forward(use_adaptive_halting=True, physical_early_exit=False)`、以及（3）**逐概念步维护逐 `(k, l)` 真 `(K, V)` 缓存的增量模式** `forward_incremental`——对任意 $k > N_{c_1}$ 恒有 $z_{c_1}^{\text{state},(k)} \equiv z_{c_1}^{\text{state},(N_{c_1})}$ 且 $p_{c_1}^{(k)} \equiv 0$，所有概念位置的输出潜向量、停机步分布与外部记忆查询次数在数学上严格等价（`[原型实测]`：在种子 7 模型、种子 23 的 `[2, 5, 64]` 输入及 `halt_head.bias=1.6` 探针下，三条路径均精确执行 `20` 次 PKM 查询；批早退与满轮逻辑冻结参考模式最大绝对差为 `0.0`，与 `forward_incremental` 潜向量最大绝对差为 `4.77 × 10⁻⁷`、停机概率最大绝对差为 `1.19 × 10⁻⁷`；在 8 概念 × 3 轮增量测试中，第 0 层 `qkv` 投影位置数从旧实现的 `132` 精确降至 `24`）。
+> **适用范围边界（与固定深度无停机模式的区分）**：当显式调用 `forward(allow_early_exit=False)`（即 `use_adaptive_halting=False`）时，模型进入**固定深度无早退演化模式**（用于固定深度训练或消融对照），此时不触发阈值停机截断（`halts_now = False`），所有有效概念均持续演化跑满 $K_{\max}$ 轮（同探针下执行全部 `60` 次 PKM 查询，潜状态继续演化），因此该模式与上述三条自适应停机路径具有不同的动力学语义，不在等价范围内。
 
 ---
 

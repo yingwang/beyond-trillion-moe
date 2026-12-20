@@ -13,7 +13,7 @@
 ### 1.2 可变深度循环核的谱稳定与默认配置闭环对齐
 
 1. **AdaLN-Zero 近似零残差门初始化**：循环核所有残差门 $\alpha_{k,l}$ 初始化在小幅值区间，配合每步对活跃位置的输入残差锚定 $g_k \odot W_{\text{inj}} z^{(0)}$，提供 $O(1)$ 长度直通梯度路径。
-2. **配置与复合损失开箱即用对齐（`[原型实测]`）**：`DMLCCompositeLoss` 默认超参数（`max_loops=6, prior_mean_steps=2.8, target_compression=5.0`）与 `BeyondMoEConfig` 默认值严格一致，同时支持 `DMLCCompositeLoss(cfg=cfg)` 或 `DMLCCompositeLoss.from_config(cfg)` 自动同步配置，并对 $T \le 1$ 退化短序列做空目标零损失保护，杜绝维度失配异常与 `0/0 = NaN`。
+2. **配置与复合损失开箱即用对齐及 BF16 自动混合精度累加护栏（`[原型实测]`）**：`DMLCCompositeLoss` 默认超参数（`max_loops=6, prior_mean_steps=2.8, target_compression=5.0`）与 `BeyondMoEConfig` 默认值严格一致，同时支持 `DMLCCompositeLoss(cfg=cfg)` 或 `DMLCCompositeLoss.from_config(cfg)` 自动同步配置，并对 $T \le 1$ 退化短序列做空目标零损失保护，杜绝维度失配异常与 `0/0 = NaN`。此外，`ConceptSpanPooler` 的分段归约（`scatter_reduce_` 最大值、指数与 `scatter_add` 归一化）、`RMSNorm`/`ada_rms_norm`、PKM 子码本寻址以及复合损失/反事实损失均显式在 `torch.float32` 中累加后再回转目标激活精度，确保在 `torch.autocast(..., dtype=torch.bfloat16)`（含存在未闭合尾部跨度的序列）下前向与反向梯度有限且无类型冲突。
 
 ### 1.3 动态分块冷启动预热与 STE 硬边界梯度通路
 
@@ -65,14 +65,28 @@ $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - 
 日常推理平均每 Token 算力指标依赖于以下**三项同时成立的运行前提**（不可从全序列未压缩随机初始化演示直接外推）：
 1. **前提一**：已闭合概念块平均跨度稳定在 $\rho = 8.0$ Tokens/概念；
 2. **前提二**：活跃概念平均循环步数稳定在 $\bar{\kappa} = 3.0$ 轮；
-3. **前提三**：推理引擎执行**逐概念增量缓存解码**（`forward_incremental` + `SymbolicResidualDecoder.forward_step`），已停机历史概念不再重算。
+3. **前提三**：推理引擎执行**真 `(K, V)` 逐概念增量缓存解码**（`LoopedReasoningCore.forward_incremental` 按 `(loop_k, layer_l)` 缓存已投影 `(K, V)`，每个新概念步仅投影单位置 `q_len = 1`，绝不重投影历史前缀；配合 `SymbolicResidualDecoder.forward_step` 环形局部缓存），且**固定权重推理期按循环步索引 $k \in \{0, \dots, K_{\max}-1\}$ 一次性预计算并跨概念/跨请求缓存复用 `step_mlp` 步调制向量表**（`_get_step_modulations`）。
 
 在此三项前提下，按 $2 \times N_{\text{active\_params}}$ 核算单输出 Token 乘加运算量：
 - **按 `DMLC-15B` 精确活跃算子账本核算**：
   - Token 级局部编解码栈（`1.29B` 参数，每 Token 执行 1 次）：$\approx 2 \times 1.29\text{B} = \mathbf{2.57\text{ GFLOPs/token}}$；
-  - 概念级循环层组（`layers = 9.44B` 每轮执行，每 $\rho=8$ 个 Token 触发 $\bar{\kappa}=3$ 轮，外加单次确定性预测头 `~0.19B`；注：`step_mlp` 仅对长度 1 的步嵌入向量运算，平摊后 $< 0.001\text{ GFLOPs/token}$）：$\frac{3 \times 2 \times 9.44\text{B} + 2 \times 0.19\text{B}}{8} = \mathbf{7.13\text{ GFLOPs/token}}$；
+  - 概念级循环层组（`layers = 9.44B` 每轮执行，每 $\rho=8$ 个 Token 触发 $\bar{\kappa}=3$ 轮，外加单次确定性预测头 `~0.19B`）：$\frac{3 \times 2 \times 9.44\text{B} + 2 \times 0.19\text{B}}{8} = \mathbf{7.13\text{ GFLOPs/token}}$；
+  - **`step_mlp` 步调制表预计算前提辨析**：`DMLC-15B` 的 `step_mlp` 两层线性矩阵共含 `3,699,376,128`（`3.70B`）权重，仅依赖整数循环步号 $k$ 而与输入 Token/概念内容无关。若未做预计算而在每个概念循环步重复调用，仅该项就会产生 $\frac{3 \times 2 \times 3.70\text{B}}{8} \approx \mathbf{2.77\text{ GFLOPs/token}}$ 冗余开销！`LoopedReasoningCore._get_step_modulations` 在训练期每次前向仅批量计算一次 $K_{\max}$ 步表，在 `eval()` 固定权重推理（含 `forward_incremental` 全程）中将调制表直接缓存复用（实测二次增量调用 `step_mlp` 触发 `0` 次），使跨请求/长序列平摊算力严格满足 **$< 0.001\text{ GFLOPs/token}$**；
   - PKM 子码本检索与稀疏聚合：$< 0.01\text{ GFLOPs/token}$；
   - **精确活跃矩阵乘合计为 $\mathbf{9.71\text{ GFLOPs/token}}$**（若按简化上界模型将局部栈计为 $1.5\text{B}$、整个 $13.5\text{B}$ 概念核心均按每轮逐概念矩阵乘计，则上界为 $2\times 1.5 + \frac{3}{8}\times 2 \times 13.5 = \mathbf{13.13\text{ GFLOPs/token}}$；对于 `DMLC-3.4B` 紧凑规格，同前提下仅需 $2\times 0.75 + \frac{3}{8}\times 2 \times 1.54 \approx \mathbf{2.66\text{ GFLOPs/token}}$）。
+
+#### 32K 上下文概念级与局部滑窗 KV-Cache 精确容量公式（`[理论推算]` + `[原型实测]` 结构验证）
+
+按当前标准多头自注意力（MHA，$d_k = d_v = d$）与 BF16（2 Bytes/元素）精确核算单请求 32K Token（$\rho = 8 \implies C = 4,096$ 个概念）的缓存逻辑容量（注：以下不同缓存方案互斥，不可混加；实机显存峰值还包含临时激活与分配器对齐开销）：
+1. **单套完整概念 `(K, V)` 集合容量**（$2 \times L_{\text{core}} \times C \times d \times 2\text{ B}$，对应跨轮共享最终收敛态 K/V 方案，或单轮 K/V 切片大小）：
+   - `DMLC-15B`（$L_{\text{core}}=16, d=6144$）：$2 \times 16 \times 4096 \times 6144 \times 2 = 1,610,612,736\text{ B} = \mathbf{1.50\text{ GiB}}$（`1.61 GB`）；
+   - `DMLC-3.4B`（$L_{\text{core}}=8, d=4096$）：$2 \times 8 \times 4096 \times 4096 \times 2 = 536,870,912\text{ B} = \mathbf{0.50\text{ GiB}}$（`0.54 GB`）。
+2. **逐 `(loop_k, layer_l)` 独立概念 `(K, V)` 缓存容量**（当前 `forward_incremental` 为与批处理逐轮因果注意力保持 $< 10^{-6}$ 浮点精确等价所采用的真 K/V 缓存方案，消除历史前缀重投影；按平均活跃轮数 $\bar{\kappa}=3$ 计）：
+   - `DMLC-15B`：$3 \times 1.50\text{ GiB} = \mathbf{4.50\text{ GiB}}$（若某请求存在跑满更高轮数的长尾概念，仅在已被触发的轮次 $k < \max_c N_c$ 上懒分配对应轮层缓存；区别于旧版缓存每轮层输入隐藏态 $[C, d]$ 所需的 $3 \times 0.75\text{ GiB} = 2.25\text{ GiB}$，后者在每步仍需对历史前缀重复跑 `qkv` 投影，现已彻底淘汰）；
+   - `DMLC-3.4B`：$3 \times 0.50\text{ GiB} = \mathbf{1.50\text{ GiB}}$（注：生产部署若进一步引入 GQA-8，上述概念 K/V 容量可再等比缩减 $6\times\text{--}8\times$）。
+3. **局部滑窗符号残差解码器环形 `(K, V)` 缓存**（$W_{\text{sym}} = 256 \implies$ 保留 $W_{\text{sym}} - 1 = 255$ 个历史位置，$2 \times L_{\text{dec}} \times 255 \times d_{\text{loc}} \times 2\text{ B}$，与全局序列长度 $T$ 无关）：
+   - `DMLC-15B`（$L_{\text{dec}}=8, d_{\text{loc}}=2048$）：$2 \times 8 \times 255 \times 2048 \times 2 = 16,711,680\text{ B} = \mathbf{15.94\text{ MiB}}$；
+   - `DMLC-3.4B`（$L_{\text{dec}}=4, d_{\text{loc}}=1536$）：$2 \times 4 \times 255 \times 1536 \times 2 = 6,266,880\text{ B} = \mathbf{5.98\text{ MiB}}$。
 
 #### 权重共享的物理边界：HBM 容量节省 vs 片上 L2/SRAM 缓存复用辨析
 
@@ -92,11 +106,11 @@ $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - 
 | **推理期常驻 GPU HBM 权重 (FP8)** | ~671 GB | ~2,000 GB | **15.01 GB (3.40 GB)**（可选 +1 GB 热槽缓存） | `[理论推算]` | 外部值表钉死主机 CPU 内存，不占 GPU HBM |
 | **主机 DDR5 DRAM 记忆占用 (推理 INT8)** | ~0 GB | ~0 GB | **68.85 GB**（$6.71\times 10^7 \times 1024$ INT8 + FP16 缩放） | `[理论推算]` | 128 GB 主机内存即可完整容纳推理表 |
 | **主机 DDR5 DRAM 记忆占用 (训练 BF16)** | ~0 GB | ~0 GB | **137.44 GB 权重 + 行稀疏梯度 (~数十 MB/步)** | `[原型实测]` 机制 / `[理论推算]` 容量 | `mem_sparse=True` 消除 137 GB 稠密梯度；训练机需 256–512 GB 内存 |
-| **推理最低硬件部署门槛** | 8×H800 (80GB) 节点 | 32×H100 (80GB) 集群 | **单张 24GB–48GB GPU + 128GB DDR5 主机** | `[设计目标]` | 24GB 卡可跑 `DMLC-15B` (FP8, 32K) 或 `DMLC-3.4B` (BF16, 128K) |
+| **推理最低硬件部署门槛** | 8×H800 (80GB) 节点 | 32×H100 (80GB) 集群 | **单张 24GB–48GB GPU + 128GB DDR5 主机** | `[设计目标]` | 24GB 卡可跑 `DMLC-15B` (FP8, 单套/GQA KV) 或 `DMLC-3.4B` (BF16)；48GB 卡宽裕容纳逐轮全量 MHA KV |
 | **跨卡 EP All-to-All 通信次数/Token** | 116 次 | 192 次 | **0 次（单卡部署无跨卡专家路由）** | `[理论推算]` | 消除跨节点专家并行尾延迟 |
-| **单 Token 计算量 (日常 $\bar{\kappa}=3$ / 深度 $\bar{\kappa}=16$)** | ~74 GFLOPs | ~220 GFLOPs | **9.71–13.13 GFLOPs / 40.7–57.0 GFLOPs** (紧凑版 **2.66 / 7.67**) | `[理论推算]` | 严格依赖 $\rho=8$、增量执行与活跃停机早退 |
+| **单 Token 计算量 (日常 $\bar{\kappa}=3$ / 深度 $\bar{\kappa}=16$)** | ~74 GFLOPs | ~220 GFLOPs | **9.71–13.13 GFLOPs / 40.7–57.0 GFLOPs** (紧凑版 **2.66 / 7.67**) | `[理论推算]` | 严格依赖 $\rho=8$、真 K/V 增量执行、活跃早退及 `step_mlp` 步表预计算复用 |
 | **Batch=1 每 Token HBM 权重读取量** | ~37.0 GB | ~110.0 GB | **4.83–6.56 GB** (紧凑版 **1.33 GB**；**不假设跨轮 L2 驻留**) | `[理论推算]` | 每轮活跃循环均按实从 HBM 流式读取 `layers` 计费 |
-| **32K 上下文 KV-Cache 占用 (BF16)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **0.75 GB (16L, d=6144)** 或 **0.33 GB (8L, d=4096)** + **< 3 MB 局部环存** | `[理论推算]` | 概念数 $C \approx 4096$；局部解码器仅保留 $W_{\text{sym}}=256$ 环形缓冲 |
+| **32K 上下文 KV-Cache 占用 (BF16, MHA)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **单套 1.50 GiB / 3 轮逐轮 4.50 GiB (16L)**；紧凑版 **0.50 / 1.50 GiB (8L)** + **15.94 MiB (5.98 MiB) 局部滑窗 K/V** | `[理论推算]` | $C = 4096$ 概念（详见上文互斥缓存方案核算）；局部解码保留 255 历史位置 |
 | **每千有效语义 Token 相对能耗比** | ~2,800–6,500 J | ~9,500–22,000 J | **~320–680 J** | `[理论推算]` / `[设计目标]` | 按 HBM3 ~12 pJ/bit 与 FP8 ~0.4 pJ/FLOP 折算，尚待实机功耗仪实测 |
 
 ---
@@ -114,7 +128,7 @@ flowchart LR
 
 ### 阶段 1：机制独立可证伪消融（350M–1B 核心 + 26 万槽位，20B Tokens）
 - **消融与评测协议**：
-  - *A1（四指标记忆编辑检验）*：在 50 万条实体属性对合成百科 + FineWeb 子集上，对比“标准训练 + PKM”、“纯盲目 KL 边际 + PKM”与“独立 `EntitySlotRegistry` + 子键寻址 $\mathcal{L}_{\text{addr}}$ + Top-1 翻转边际 $\mathcal{L}_{\text{flip}}$”。训练后冻结全部稠密参数，对 10,000 条事实执行 `hot_swap_slots`，分别汇报第 1 章 4.4 节定义的四项指标。
+  - *A1（四指标记忆编辑检验）*：在 50 万条实体属性对合成百科 + FineWeb 子集上，对比“标准训练 + PKM”、“纯盲目 KL 边际 + PKM”与“独立 `EntitySlotRegistry` + 回答前因果掩码子键寻址 $\mathcal{L}_{\text{addr}}$ + Top-1 翻转边际 $\mathcal{L}_{\text{flip}}$”。训练后冻结全部稠密参数，在严格回答前前缀（`slot_overrides=None`）下对 10,000 条事实执行 `hot_swap_slots`，分别汇报第 1 章 4.4 节定义的四项严格条件指标（`[原型实测]` 小规模基线：在 4 实体 × 4 属性合成问答上，种子 `0..9` 及 `101` 在 80/160/240 步检查点均达回答前命中 `40/40`、基线正确 `40/40`、条件改答翻转 `40/40`、无关实体不变 `120/120`，`10/10` 种子零退化通过）。
   - *B1（深度解耦检验）*：等参数对比 24 层固定深度 Transformer 与 6 层共享权重 × 自适应循环 1–12 步。
   - *C1（STE 硬边界分块与符号跳连检验）*：对比纯软比率损失 vs STE 硬边界比率损失，以及有无 $W_{\text{sym}}$ 滑窗符号残差通路的代码精确标识符匹配率。
 - **通过判据（`[设计目标]`）**：

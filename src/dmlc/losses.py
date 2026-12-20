@@ -4,6 +4,7 @@ and Counterfactual Entity/Fact Permutation Helper.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -11,8 +12,48 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .concept_chunker import LatentWorldPredictor
+from .concept_chunker import LatentWorldPredictor, build_pre_answer_concept_mask
 from .memory import EntitySlotRegistry
+
+
+@torch.no_grad()
+def evaluate_pre_answer_hit_rate(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    fact_target_positions: torch.Tensor,
+    target_slots: torch.Tensor,
+    allow_early_exit: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Evaluate unassisted pre-answer natural hit rate with slot_overrides=None.
+
+    Guarantees zero post-answer concept leakage and zero multi-loop candidate-override
+    contamination: only concepts causally closed at or before fact_target_positions[b]
+    (identically matching prefix input_ids[b, :fact_target_positions[b] + 1]) count.
+    """
+    sig = inspect.signature(model.forward)
+    kwargs: Dict[str, Any] = {
+        "slot_overrides": None,
+        "target_slots": target_slots,
+    }
+    if "fact_target_positions" in sig.parameters:
+        kwargs["fact_target_positions"] = fact_target_positions
+    if allow_early_exit is not None and "allow_early_exit" in sig.parameters:
+        kwargs["allow_early_exit"] = allow_early_exit
+
+    out = model(input_ids, **kwargs)
+    hit_mask = out.get("mem_natural_hit_mask")
+    hit_rate = (
+        float(hit_mask.float().mean().item())
+        if (hit_mask is not None and hit_mask.numel() > 0)
+        else float(out.get("natural_hit_rate", 0.0))
+    )
+    return {
+        "pre_answer_natural_hit_rate": hit_rate,
+        "natural_hit_rate": hit_rate,
+        "mem_natural_hit_mask": hit_mask,
+        "concept_end_positions": out.get("concept_end_positions"),
+        "pre_answer_concept_mask": out.get("pre_answer_concept_mask"),
+    }
 
 
 class VICRegLoss(nn.Module):
@@ -52,10 +93,11 @@ class VICRegLoss(nn.Module):
 
         num_samples, dim = flat.shape
         if num_samples < 2 or dim == 0:
-            zero = z.sum() * 0.0
+            zero = z.float().sum() * 0.0
             return zero, zero, zero
 
-        centered = flat - flat.mean(dim=0, keepdim=True)
+        flat_f = flat.float()
+        centered = flat_f - flat_f.mean(dim=0, keepdim=True)
         var = centered.pow(2).sum(dim=0) / (num_samples - 1)
         std = torch.sqrt(var + self.eps)
         var_loss = F.relu(self.std_target - std).mean()
@@ -102,12 +144,13 @@ class PonderKLRegularizer(nn.Module):
                 return step_probs.sum() * 0.0
             probs_valid = step_probs.reshape(-1, step_probs.size(-1))
 
-        p_safe = probs_valid.clamp_min(1e-8)
+        probs_f = probs_valid.float()
+        p_safe = probs_f.clamp_min(1e-8)
         log_p = torch.where(
-            probs_valid > 0, p_safe.log(), torch.zeros_like(probs_valid)
+            probs_f > 0, p_safe.log(), torch.zeros_like(probs_f)
         )
-        log_prior = self.log_prior.to(dtype=step_probs.dtype, device=step_probs.device)
-        kl_per_pos = (probs_valid * (log_p - log_prior.unsqueeze(0))).sum(dim=-1)
+        log_prior = self.log_prior.to(dtype=torch.float32, device=step_probs.device)
+        kl_per_pos = (probs_f * (log_p - log_prior.unsqueeze(0))).sum(dim=-1)
         return kl_per_pos.mean()
 
 
@@ -151,10 +194,10 @@ class ConditionalFlowMatchingLoss(nn.Module):
         target_vel = z_target - eps
 
         pred_vel = predictor.predict_velocity(z_tau, tau, h_c)
-        cfm_mse = F.mse_loss(pred_vel, target_vel)
+        cfm_mse = F.mse_loss(pred_vel.float(), target_vel.float())
 
         # 2. JEPA deterministic point predictor cosine alignment
-        cos_sim = F.cosine_similarity(z_hat, z_target, dim=-1)
+        cos_sim = F.cosine_similarity(z_hat.float(), z_target.float(), dim=-1)
         jepa_loss = (1.0 - cos_sim).mean()
 
         return cfm_mse + self.jepa_cosine_weight * jepa_loss, cfm_mse
@@ -171,6 +214,7 @@ class CounterfactualLossOutput:
     addressing_loss: Optional[torch.Tensor] = None
     answer_flip_loss: Optional[torch.Tensor] = None
     natural_hit_rate: float = 0.0
+    pre_answer_natural_hit_rate: float = 0.0
     valid_pair_count: int = 0
 
 
@@ -253,6 +297,8 @@ class CounterfactualFactPerturber(nn.Module):
         irrelevant non-target tokens without flipping argmax), flip_loss is zero iff
         cf_tokens strictly beats every competing vocabulary token by flip_margin.
         """
+        pred_logits_orig = pred_logits_orig.float()
+        pred_logits_cf = pred_logits_cf.float()
         n_valid, vocab_size = pred_logits_cf.shape
         row_idx = torch.arange(n_valid, device=pred_logits_cf.device)
 
@@ -333,8 +379,16 @@ class CounterfactualFactPerturber(nn.Module):
                 addressing_loss=zero_anchor,
                 answer_flip_loss=zero_anchor,
                 natural_hit_rate=0.0,
+                pre_answer_natural_hit_rate=0.0,
                 valid_pair_count=0,
             )
+
+        fwd_params = inspect.signature(model.forward).parameters
+        pos_kw: Dict[str, Any] = (
+            {"fact_target_positions": target_pos}
+            if "fact_target_positions" in fwd_params
+            else {}
+        )
 
         base_out: Optional[Dict[str, Any]] = None
         if base_logits is None:
@@ -342,6 +396,7 @@ class CounterfactualFactPerturber(nn.Module):
                 input_ids,
                 slot_overrides=(entity_slot_indices, orig_slot_vals),
                 target_slots=entity_slot_indices,
+                **pos_kw,
             )
             base_logits = base_out["logits"]
 
@@ -352,11 +407,12 @@ class CounterfactualFactPerturber(nn.Module):
             cf_input_ids,
             slot_overrides=(entity_slot_indices, perm_slot_vals),
             target_slots=entity_slot_indices,
+            **pos_kw,
         )
         cf_logits = cf_out["logits"]
 
-        pred_logits_cf = cf_logits[batch_arange, target_pos, :][changed_mask]
-        pred_logits_orig = base_logits[batch_arange, target_pos, :][changed_mask]
+        pred_logits_cf = cf_logits[batch_arange, target_pos, :][changed_mask].float()
+        pred_logits_orig = base_logits[batch_arange, target_pos, :][changed_mask].float()
         cf_targets = permuted_fact_tokens[changed_mask]
         orig_targets = orig_fact_tokens[changed_mask]
 
@@ -388,10 +444,45 @@ class CounterfactualFactPerturber(nn.Module):
             sum(addr_terms) / len(addr_terms) if addr_terms else zero_anchor
         )
 
-        if base_out is not None and "natural_hit_rate" in base_out:
-            nat_hit_rate = float(base_out["natural_hit_rate"])
-        else:
-            nat_hit_rate = float(cf_out.get("natural_hit_rate", 0.0))
+        # Clean unassisted pre-answer natural hit evaluation (slot_overrides=None):
+        # reuse causal prefix-invariant concepts from base_out when available so no
+        # multi-loop override contamination or post-answer concept hits leak in.
+        with torch.no_grad():
+            reasoning_core = getattr(model, "reasoning_core", None)
+            if (
+                reasoning_core is not None
+                and base_out is not None
+                and "concepts" in base_out
+                and "concept_valid_mask" in base_out
+            ):
+                pre_mask = base_out.get("pre_answer_concept_mask")
+                if pre_mask is None and base_out.get("concept_end_positions") is not None:
+                    pre_mask = build_pre_answer_concept_mask(
+                        base_out["concept_end_positions"],
+                        base_out["concept_valid_mask"],
+                        target_pos,
+                    )
+                unassisted_rec = reasoning_core(
+                    base_out["concepts"].detach(),
+                    valid_mask=base_out["concept_valid_mask"],
+                    slot_overrides=None,
+                    target_slots=entity_slot_indices,
+                    addressing_concept_mask=pre_mask,
+                )
+                hit_mask = unassisted_rec.mem_natural_hit_mask
+                nat_hit_rate = (
+                    float(hit_mask.float().mean().item())
+                    if (hit_mask is not None and hit_mask.numel() > 0)
+                    else 0.0
+                )
+            else:
+                eval_info = evaluate_pre_answer_hit_rate(
+                    model=model,
+                    input_ids=input_ids,
+                    fact_target_positions=target_pos,
+                    target_slots=entity_slot_indices,
+                )
+                nat_hit_rate = float(eval_info["pre_answer_natural_hit_rate"])
 
         total = (
             permuted_ce
@@ -407,6 +498,7 @@ class CounterfactualFactPerturber(nn.Module):
             addressing_loss=addr_loss,
             answer_flip_loss=flip_loss,
             natural_hit_rate=nat_hit_rate,
+            pre_answer_natural_hit_rate=nat_hit_rate,
             valid_pair_count=valid_pair_count,
         )
 
@@ -477,20 +569,20 @@ class DMLCCompositeLoss(nn.Module):
 
         # 1. Primary exact next-token autoregressive cross-entropy (guarded for T <= 1)
         if targets.numel() == 0:
-            ar_loss = logits.sum() * 0.0
-            loc_ce = local_logits.sum() * 0.0
+            ar_loss = logits.float().sum() * 0.0
+            loc_ce = local_logits.float().sum() * 0.0
         else:
             ar_loss = F.cross_entropy(
-                logits[:, :-1, :].reshape(-1, vocab_size), targets.view(-1)
+                logits[:, :-1, :].float().reshape(-1, vocab_size), targets.view(-1)
             )
             loc_ce = F.cross_entropy(
-                local_logits[:, :-1, :].reshape(-1, vocab_size), targets.view(-1)
+                local_logits[:, :-1, :].float().reshape(-1, vocab_size), targets.view(-1)
             )
 
         # 2. Hard-boundary STE coupled compression ratio Lagrangian penalty
         target_rate = 1.0 / max(self.target_compression, 1.0)
         if boundary_probs.numel() == 0:
-            ratio_loss = boundary_probs.sum() * 0.0
+            ratio_loss = boundary_probs.float().sum() * 0.0
         else:
             b_ste = model_outputs.get("b_ste")
             if b_ste is None:
@@ -499,7 +591,7 @@ class DMLCCompositeLoss(nn.Module):
                     b_ste = b_hard + boundary_probs - boundary_probs.detach()
                 else:
                     b_ste = boundary_probs
-            ratio_loss = (b_ste.mean() - target_rate).pow(2)
+            ratio_loss = (b_ste.float().mean() - target_rate).pow(2)
 
         # 3. JEPA + Conditional Flow Matching world-state trajectory loss
         world_loss, cfm_mse = self.cfm_loss(
