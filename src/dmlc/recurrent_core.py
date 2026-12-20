@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .memory import ProductKeyExternalMemory
+from .memory import ProductKeyExternalMemory, _guard_no_grad_autocast_cache
 
 _CORE_UID_COUNTER = itertools.count(1)
 
@@ -173,6 +173,50 @@ class IncrementalLoopKVCache:
         ) = snap  # type: ignore[misc]
         self._filled_lens = [row[:] for row in filled_copy]  # type: ignore[attr-defined]
 
+    def _snapshot_buffers(
+        self,
+    ) -> Tuple[
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        List[List[Optional[torch.Tensor]]],
+        List[List[Optional[torch.Tensor]]],
+    ]:
+        return (
+            self._frozen_buf,
+            self._valid_buf,
+            [row[:] for row in self._k_bufs],
+            [row[:] for row in self._v_bufs],
+        )
+
+    def _restore_buffers(
+        self,
+        snap: Tuple[
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            List[List[Optional[torch.Tensor]]],
+            List[List[Optional[torch.Tensor]]],
+        ],
+    ) -> None:
+        frozen_buf, valid_buf, k_copy, v_copy = snap
+        self._frozen_buf = frozen_buf
+        self._valid_buf = valid_buf
+        self._k_bufs = [row[:] for row in k_copy]
+        self._v_bufs = [row[:] for row in v_copy]
+
+    def _next_paged_capacity(self, cur_cap: int, target_need: int) -> int:
+        """Compute bounded capacity growth with sub-page doubling and fixed-page ceiling.
+
+        Caps tail over-reservation per active loop strictly below page_size columns
+        once capacity reaches page_size, preventing 2x capacity overshoot on late
+        high-depth bursts.
+        """
+        if target_need <= self.page_size:
+            return min(max(target_need, cur_cap * 2), self.page_size)
+        paged = ((target_need + self.page_size - 1) // self.page_size) * self.page_size
+        if self._reserve_hint >= target_need:
+            return min(paged, max(target_need, self._reserve_hint))
+        return paged
+
     def reserve(
         self,
         bsz: int,
@@ -203,7 +247,7 @@ class IncrementalLoopKVCache:
             self._valid_buf = torch.ones(bsz, cap, device=device, dtype=torch.bool)
         elif self._frozen_buf.size(1) < target_concepts:
             cur_cap = self._frozen_buf.size(1)
-            new_cap = max(target_concepts, cur_cap * 2, cur_cap + self.page_size)
+            new_cap = self._next_paged_capacity(cur_cap, target_concepts)
             new_buf = torch.empty(
                 bsz, new_cap, self.d_model, device=device, dtype=dtype
             )
@@ -241,7 +285,7 @@ class IncrementalLoopKVCache:
             )
         elif self._valid_buf.size(1) < needed:
             cur_cap = self._valid_buf.size(1)
-            new_cap = max(needed, cur_cap * 2, cur_cap + self.page_size)
+            new_cap = self._next_paged_capacity(cur_cap, needed)
             new_valid = torch.ones(
                 bsz, new_cap, device=valid_2d.device, dtype=torch.bool
             )
@@ -306,10 +350,7 @@ class IncrementalLoopKVCache:
                 self._allocated_in_inference_mode = True
         elif k_buf.size(2) < target_need:
             cur_cap = k_buf.size(2)
-            if cur_cap < self.page_size:
-                new_cap = max(target_need, cur_cap * 2)
-            else:
-                new_cap = max(target_need, cur_cap * 2, cur_cap + self.page_size)
+            new_cap = self._next_paged_capacity(cur_cap, target_need)
             new_k = torch.empty(
                 bsz,
                 self.num_heads,
@@ -421,17 +462,56 @@ class CausalConceptSelfAttention(nn.Module):
         return k, v
 
     @staticmethod
+    def _has_internal_or_left_padding(key_valid_mask: torch.Tensor) -> bool:
+        """Return True iff an invalid key precedes a valid query within any row.
+
+        All-valid, all-invalid, and purely right-padded rows are non-increasing boolean
+        prefixes (1..10..0), for which causal masking already excludes every right-padded
+        key position from every valid query without allocating an O(C^2) boolean mask.
+        """
+        if key_valid_mask.size(1) <= 1 or key_valid_mask.device.type == "meta":
+            return False
+        kv = key_valid_mask.bool()
+        return bool((~kv[:, :-1] & kv[:, 1:]).any())
+
+    @staticmethod
+    def _build_causal_key_mask(
+        seq_c: int, key_valid_mask: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Construct reusable [B, 1, C, C] causal + valid-key SDPA mask and row gate."""
+        device = key_valid_mask.device
+        causal = torch.ones(seq_c, seq_c, dtype=torch.bool, device=device).tril()
+        allow = (
+            causal.unsqueeze(0).unsqueeze(0)
+            & key_valid_mask.bool()[:, None, None, :]
+        )
+        row_has_key = allow.any(dim=-1, keepdim=True)
+        diag_fallback = torch.eye(seq_c, dtype=torch.bool, device=device).view(
+            1, 1, seq_c, seq_c
+        )
+        safe_mask = torch.where(row_has_key, allow, diag_fallback)
+        return safe_mask, row_has_key
+
+    @staticmethod
     def _masked_single_query_sdpa(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
         key_valid_mask: Optional[torch.Tensor] = None,
+        active_query_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run single-query SDPA masking invalid key positions while guarding all-False rows."""
-        if key_valid_mask is None or (
-            k.device.type != "meta" and bool(key_valid_mask.all())
-        ):
+        if key_valid_mask is None:
             return F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        if k.device.type != "meta":
+            kv = key_valid_mask.bool()
+            if active_query_mask is not None:
+                aq = active_query_mask.bool().reshape(-1, 1)
+                no_invalid_on_active = not bool((aq & (~kv)).any())
+            else:
+                no_invalid_on_active = bool(kv.all())
+            if no_invalid_on_active:
+                return F.scaled_dot_product_attention(q, k, v, is_causal=False)
         allow = key_valid_mask.bool()[:, None, None, :]  # [B, 1, 1, L]
         row_has_key = allow.any(dim=-1, keepdim=True)  # [B, 1, 1, 1]
         fallback = torch.zeros_like(allow)
@@ -444,7 +524,10 @@ class CausalConceptSelfAttention(nn.Module):
         return attn_out * row_has_key.to(attn_out.dtype)
 
     def forward(
-        self, x: torch.Tensor, key_valid_mask: Optional[torch.Tensor] = None
+        self,
+        x: torch.Tensor,
+        key_valid_mask: Optional[torch.Tensor] = None,
+        precomputed_attn_mask: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         bsz, seq_c, _ = x.shape
         if seq_c == 0:
@@ -455,24 +538,24 @@ class CausalConceptSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        if key_valid_mask is None or (
-            x.device.type != "meta" and bool(key_valid_mask.all())
-        ):
-            # Lower-triangular causal mask ensures concept c ONLY attends to c' <= c
-            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        else:
-            causal = torch.ones(
-                seq_c, seq_c, dtype=torch.bool, device=x.device
-            ).tril()
-            allow = (
-                causal.unsqueeze(0).unsqueeze(0)
-                & key_valid_mask.bool()[:, None, None, :]
+        if precomputed_attn_mask is not None:
+            safe_mask, row_has_key = precomputed_attn_mask
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=safe_mask, is_causal=False
             )
-            row_has_key = allow.any(dim=-1, keepdim=True)
-            diag_fallback = torch.eye(
-                seq_c, dtype=torch.bool, device=x.device
-            ).view(1, 1, seq_c, seq_c)
-            safe_mask = torch.where(row_has_key, allow, diag_fallback)
+            attn_out = attn_out * row_has_key.to(attn_out.dtype)
+        elif key_valid_mask is None or (
+            x.device.type != "meta"
+            and not self._has_internal_or_left_padding(key_valid_mask)
+        ):
+            # Lower-triangular causal mask excludes all right-padded positions j > i
+            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if key_valid_mask is not None:
+                attn_out = attn_out * key_valid_mask.bool()[:, None, :, None].to(
+                    attn_out.dtype
+                )
+        else:
+            safe_mask, row_has_key = self._build_causal_key_mask(seq_c, key_valid_mask)
             attn_out = F.scaled_dot_product_attention(
                 q, k, v, attn_mask=safe_mask, is_causal=False
             )
@@ -515,6 +598,7 @@ class CausalConceptSelfAttention(nn.Module):
         loop_idx: int = 0,
         layer_idx: int = 0,
         key_valid_mask: Optional[torch.Tensor] = None,
+        active_query_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Incremental single-concept causal query using true projected (K, V) cache.
 
@@ -567,7 +651,11 @@ class CausalConceptSelfAttention(nn.Module):
                 v_all = torch.cat([kv_cache[1], v_cur], dim=2)
 
         attn_out = self._masked_single_query_sdpa(
-            q_cur, k_all, v_all, key_valid_mask=key_valid_mask
+            q_cur,
+            k_all,
+            v_all,
+            key_valid_mask=key_valid_mask,
+            active_query_mask=active_query_mask,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.d_model)
         return self.o_proj(attn_out), (k_all, v_all)
@@ -608,11 +696,14 @@ class SharedCoreLayer(nn.Module):
             torch.Tensor,
         ],
         key_valid_mask: Optional[torch.Tensor] = None,
+        precomputed_attn_mask: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         gamma_a, beta_a, alpha_a, gamma_f, beta_f, alpha_f = mod_params
         h = ada_rms_norm(x, gamma_a, beta_a)
         x = x + alpha_a.to(x.dtype) * self.attn(
-            h, key_valid_mask=key_valid_mask
+            h,
+            key_valid_mask=key_valid_mask,
+            precomputed_attn_mask=precomputed_attn_mask,
         ).to(x.dtype)
         h2 = ada_rms_norm(x, gamma_f, beta_f)
         x = x + alpha_f.to(x.dtype) * self.ffn(h2).to(x.dtype)
@@ -660,6 +751,7 @@ class SharedCoreLayer(nn.Module):
         loop_idx: int = 0,
         layer_idx: int = 0,
         key_valid_mask: Optional[torch.Tensor] = None,
+        active_query_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Incremental single-concept execution with true per-(loop, layer) K/V cache."""
         gamma_a, beta_a, alpha_a, gamma_f, beta_f, alpha_f = mod_params
@@ -677,6 +769,7 @@ class SharedCoreLayer(nn.Module):
             loop_idx=loop_idx,
             layer_idx=layer_idx,
             key_valid_mask=key_valid_mask,
+            active_query_mask=active_query_mask,
         )
         x_cur = x_cur + alpha_a.to(x_cur.dtype) * attn_out.to(x_cur.dtype)
         h2 = ada_rms_norm(x_cur, gamma_f, beta_f)
@@ -722,10 +815,18 @@ class RecurrentOutput:
     call_backfill_kv_positions: int = 0  # per-call K/V-only backfill time-columns per layer
     cumulative_active_concept_steps: int = 0  # cumulative active (b, c) concept-steps across stream
     cumulative_memory_query_count: int = 0  # cumulative PKM queries across stream
-    allocated_kv_positions: int = 0  # physical reserved K/V positions per layer
-    allocated_kv_bytes: int = 0  # physical allocated K+V buffer bytes across all loops & layers
+    allocated_kv_positions: int = 0  # physical reserved K/V positions per layer (0 in batch mode)
+    allocated_kv_bytes: int = 0  # physical allocated K+V buffer bytes (0 in batch mode)
     logical_kv_bytes: int = 0  # logical K+V bytes for active prefix lengths L_k
     cache: Optional[IncrementalLoopKVCache] = None  # persistent streaming K/V cache
+    applied_use_adaptive_halting: bool = False
+    applied_physical_early_exit: bool = False
+    per_step_col_active: Optional[torch.Tensor] = None  # [K_max, C] bool active time-columns
+    per_step_p1_sums: Optional[torch.Tensor] = None  # [K_max, H_m, M] float32
+    per_step_p2_sums: Optional[torch.Tensor] = None  # [K_max, H_m, M] float32
+    per_step_q_counts: Optional[torch.Tensor] = None  # [K_max] float32
+    per_step_addr_sums: Optional[torch.Tensor] = None  # [K_max] float32
+    per_step_addr_counts: Optional[torch.Tensor] = None  # [K_max] float32
 
 
 class LoopedReasoningCore(nn.Module):
@@ -824,12 +925,17 @@ class LoopedReasoningCore(nn.Module):
         return super()._apply(fn, *args, **kwargs)
 
     def _cache_binding_signature(self) -> Tuple[object, ...]:
-        """Return instance + weight-generation + parameter version signature for stream caches."""
+        """Return instance + weight/memory generation + parameter version signature."""
         param_versions: List[Tuple[int, int]] = []
         for p in self.parameters():
             ver = 0 if p.is_inference() else int(p._version)
             param_versions.append((p.data_ptr(), ver))
-        return (self._core_uid, self._weight_generation, tuple(param_versions))
+        mem_gen = (
+            int(getattr(self.external_memory, "_memory_generation", 0))
+            if self.external_memory is not None
+            else 0
+        )
+        return (self._core_uid, self._weight_generation, mem_gen, tuple(param_versions))
 
     def _step_cache_signature(
         self, device: torch.device, dtype: torch.dtype
@@ -911,24 +1017,30 @@ class LoopedReasoningCore(nn.Module):
         use_adaptive_halting: Optional[bool] = None,
         physical_early_exit: Optional[bool] = None,
     ) -> RecurrentOutput:
-        """Execute continuous latent rollout across 1..max_loops passes.
+        with _guard_no_grad_autocast_cache():
+            return self._forward_batch_impl(
+                z0=z0,
+                valid_mask=valid_mask,
+                slot_overrides=slot_overrides,
+                allow_early_exit=allow_early_exit,
+                target_slots=target_slots,
+                addressing_concept_mask=addressing_concept_mask,
+                use_adaptive_halting=use_adaptive_halting,
+                physical_early_exit=physical_early_exit,
+            )
 
-        Args:
-            z0: [B, C, d_model] initial concept sequence vectors.
-            valid_mask: Optional [B, C] boolean mask of valid concepts.
-            slot_overrides: Optional dynamic slot table passed to external memory.
-            allow_early_exit: Shorthand controlling both adaptive halting and physical
-                loop break when use_adaptive_halting / physical_early_exit are omitted.
-            target_slots: Optional [B, S_ov] target slots for factorized addressing loss.
-            addressing_concept_mask: Optional [B, C] or [B, C, S_ov] causal pre-answer mask
-                restricting addressing supervision and natural_hit_mask strictly to concepts
-                closed at or before fact_target_positions.
-            use_adaptive_halting: Logical halting rule (freezes state & skips memory queries
-                once survival S^(k) < halt_eps). Defaults to allow_early_exit (or not training).
-            physical_early_exit: Physical outer-loop termination once all items halt. Setting
-                use_adaptive_halting=True, physical_early_exit=False runs all max_loops as an
-                exact full-loop logical-freeze reference matching early-exit & incremental paths.
-        """
+    def _forward_batch_impl(
+        self,
+        z0: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        allow_early_exit: Optional[bool] = None,
+        target_slots: Optional[torch.Tensor] = None,
+        addressing_concept_mask: Optional[torch.Tensor] = None,
+        use_adaptive_halting: Optional[bool] = None,
+        physical_early_exit: Optional[bool] = None,
+    ) -> RecurrentOutput:
+        """Execute continuous latent rollout across 1..max_loops passes."""
         if use_adaptive_halting is None:
             use_adaptive_halting = (
                 (not self.training)
@@ -950,6 +1062,14 @@ class LoopedReasoningCore(nn.Module):
         bsz, seq_c, d = z0.shape
         device = z0.device
         dtype = z0.dtype
+
+        if self.external_memory is not None:
+            if target_slots is not None:
+                self.external_memory._validate_slot_indices(target_slots, "target_slots")
+            if slot_overrides is not None:
+                self.external_memory._validate_slot_indices(
+                    slot_overrides[0], "slot_overrides[0]"
+                )
 
         if valid_mask is None:
             valid_mask_b = torch.ones(bsz, seq_c, dtype=torch.bool, device=device)
@@ -974,12 +1094,44 @@ class LoopedReasoningCore(nn.Module):
         )
         still_running = valid_mask_b.clone()
 
+        shared_attn_mask: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if valid_mask is not None and CausalConceptSelfAttention._has_internal_or_left_padding(
+            valid_mask_b
+        ):
+            shared_attn_mask = CausalConceptSelfAttention._build_causal_key_mask(
+                seq_c, valid_mask_b
+            )
+
         step_states: List[torch.Tensor] = []
         step_probs_list: List[torch.Tensor] = []
         mem_losses: List[torch.Tensor] = []
         addr_losses: List[torch.Tensor] = []
         natural_hits: Optional[torch.Tensor] = None
         final_indices_flat: Optional[torch.Tensor] = None
+
+        per_step_col_active = torch.zeros(
+            self.max_loops, seq_c, dtype=torch.bool, device=device
+        )
+        if self.external_memory is not None:
+            hm = self.external_memory.num_heads
+            msz = self.external_memory.sub_size
+            p1_sums_list: List[torch.Tensor] = [
+                torch.zeros(hm, msz, dtype=torch.float32, device=device)
+                for _ in range(self.max_loops)
+            ]
+            p2_sums_list: List[torch.Tensor] = [
+                torch.zeros(hm, msz, dtype=torch.float32, device=device)
+                for _ in range(self.max_loops)
+            ]
+        else:
+            p1_sums_list = []
+            p2_sums_list = []
+        q_counts_list: List[float] = [0.0 for _ in range(self.max_loops)]
+        addr_sums_list: List[torch.Tensor] = [
+            torch.zeros((), dtype=torch.float32, device=device)
+            for _ in range(self.max_loops)
+        ]
+        addr_counts_list: List[float] = [0.0 for _ in range(self.max_loops)]
 
         executed_steps = 0
         active_concept_steps = 0
@@ -998,11 +1150,16 @@ class LoopedReasoningCore(nn.Module):
             executed_steps = k + 1
             active_concept_steps += num_active
             per_step_active_counts.append(num_active)
-            if num_active > 0 and seq_c > 0 and self.num_core_layers > 0:
+            if num_active > 0 and seq_c > 0:
                 any_c = active.any(dim=0)
-                l_k = int(any_c.nonzero(as_tuple=False)[-1].item()) + 1
-                q_k = int(any_c.sum().item())
-                q_projected_sample_positions += bsz * seq_c
+                per_step_col_active[k] = any_c
+                if self.num_core_layers > 0:
+                    l_k = int(any_c.nonzero(as_tuple=False)[-1].item()) + 1
+                    q_k = int(any_c.sum().item())
+                    q_projected_sample_positions += bsz * seq_c
+                else:
+                    l_k = 0
+                    q_k = 0
             else:
                 l_k = 0
                 q_k = 0
@@ -1028,7 +1185,8 @@ class LoopedReasoningCore(nn.Module):
                     layer_out = layer(
                         cur,
                         layer_mods,  # type: ignore[arg-type]
-                        key_valid_mask=valid_mask_b,
+                        key_valid_mask=None,
+                        precomputed_attn_mask=shared_attn_mask,
                     )
                     cur = torch.where(active_3d, layer_out.to(cur.dtype), cur)
 
@@ -1055,11 +1213,23 @@ class LoopedReasoningCore(nn.Module):
                     )
                     memory_query_count += mem_out.active_queries
                     mem_losses.append(mem_out.balance_loss)
+                    if mem_out.p1_sum is not None and mem_out.p2_sum is not None:
+                        p1_sums_list[k] = mem_out.p1_sum
+                        p2_sums_list[k] = mem_out.p2_sum
+                        q_counts_list[k] = float(mem_out.active_queries)
                     if (
                         mem_out.addressing_loss is not None
                         and mem_out.eligible_addressing_queries > 0
                     ):
                         addr_losses.append(mem_out.addressing_loss)
+                        if (
+                            mem_out.addressing_nll_sum is not None
+                            and mem_out.eligible_addressing_samples > 0
+                        ):
+                            addr_sums_list[k] = mem_out.addressing_nll_sum
+                            addr_counts_list[k] = float(
+                                mem_out.eligible_addressing_samples
+                            )
                     if mem_out.natural_hit_mask is not None:
                         natural_hits = (
                             mem_out.natural_hit_mask
@@ -1170,7 +1340,7 @@ class LoopedReasoningCore(nn.Module):
                 if self.external_memory is not None
                 else 0.0
             )
-        ).to(dtype)
+        )
 
         if mem_losses:
             mem_balance = torch.stack(mem_losses).mean()
@@ -1252,9 +1422,25 @@ class LoopedReasoningCore(nn.Module):
             call_backfill_kv_positions=backfill_kv_pos,
             cumulative_active_concept_steps=active_concept_steps,
             cumulative_memory_query_count=memory_query_count,
-            allocated_kv_positions=total_kv_cache_pos,
-            allocated_kv_bytes=logical_bytes,
+            allocated_kv_positions=0,
+            allocated_kv_bytes=0,
             logical_kv_bytes=logical_bytes,
+            applied_use_adaptive_halting=bool(use_adaptive_halting),
+            applied_physical_early_exit=bool(physical_early_exit),
+            per_step_col_active=per_step_col_active,
+            per_step_p1_sums=(
+                torch.stack(p1_sums_list, dim=0) if p1_sums_list else None
+            ),
+            per_step_p2_sums=(
+                torch.stack(p2_sums_list, dim=0) if p2_sums_list else None
+            ),
+            per_step_q_counts=torch.tensor(
+                q_counts_list, dtype=torch.float32, device=device
+            ),
+            per_step_addr_sums=torch.stack(addr_sums_list, dim=0),
+            per_step_addr_counts=torch.tensor(
+                addr_counts_list, dtype=torch.float32, device=device
+            ),
         )
 
     @torch.no_grad()
@@ -1295,6 +1481,7 @@ class LoopedReasoningCore(nn.Module):
         bsz, seq_c, d = z0.shape
         device = z0.device
         dtype = z0.dtype
+
         if valid_mask is None:
             valid_mask_b = torch.ones(bsz, seq_c, dtype=torch.bool, device=device)
         else:
@@ -1381,13 +1568,14 @@ class LoopedReasoningCore(nn.Module):
         all_step_mods = self._get_step_modulations(device=device, dtype=dtype)
 
         snap_meta = cache._snapshot_metadata()
+        snap_bufs = cache._snapshot_buffers()
         prev_q_pos = cache.q_projected_positions
         prev_q_sample_pos = cache.q_projected_sample_positions
         prev_bf_pos = cache.backfill_kv_positions
 
         try:
             start_c = cache.total_concepts
-            if seq_c > 0 or cache.has_state():
+            if seq_c > 0:
                 cache._owner_signature = owner_sig
                 cache._batch_size = bsz
                 cache._device = device
@@ -1395,7 +1583,7 @@ class LoopedReasoningCore(nn.Module):
                 cache._kv_dtype = kv_dtype
                 if in_inference_mode:
                     cache._allocated_in_inference_mode = True
-            cache.reserve(bsz, start_c + seq_c, device=device, dtype=dtype)
+                cache.reserve(bsz, start_c + seq_c, device=device, dtype=dtype)
 
             out_latents: List[torch.Tensor] = []
             out_probs: List[torch.Tensor] = []
@@ -1482,6 +1670,7 @@ class LoopedReasoningCore(nn.Module):
                                 loop_cache=cache,
                                 loop_idx=k,
                                 layer_idx=l_idx,
+                                active_query_mask=active_c,
                             )
                             cur_c = torch.where(
                                 active_3d, upd_c.to(cur_c.dtype), cur_c
@@ -1586,52 +1775,59 @@ class LoopedReasoningCore(nn.Module):
 
             cache.cumulative_active_concept_steps += total_active_steps
             cache.cumulative_memory_query_count += total_mem_queries
+
+            cache_loops = max_exec
+            if self.num_core_layers > 0:
+                for k in range(self.max_loops):
+                    if cache.filled_len(k, 0) > 0:
+                        cache_loops = max(cache_loops, k + 1)
+            step_cache_lens = cache.per_step_cache_lengths(cache_loops)
+            total_kv_pos = sum(step_cache_lens)
+
+            return RecurrentOutput(
+                latent_out=(
+                    torch.cat(out_latents, dim=1) if out_latents else z0_clean
+                ),
+                step_probs=(
+                    torch.cat(out_probs, dim=1)
+                    if out_probs
+                    else torch.zeros(
+                        bsz, 0, self.max_loops, device=device, dtype=dtype
+                    )
+                ),
+                expected_steps=(
+                    torch.cat(out_expected, dim=1)
+                    if out_expected
+                    else torch.zeros(bsz, 0, device=device, dtype=dtype)
+                ),
+                executed_steps=max_exec,
+                mem_balance_loss=torch.zeros((), device=device, dtype=dtype),
+                last_retrieved_indices=(
+                    torch.cat(all_indices, dim=1) if all_indices else None
+                ),
+                active_concept_steps=total_active_steps,
+                memory_query_count=total_mem_queries,
+                per_step_active_counts=per_step_active[:max_exec],
+                per_step_cache_lengths=step_cache_lens,
+                total_kv_cache_positions=total_kv_pos,
+                backfill_kv_positions=cache.backfill_kv_positions,
+                q_projected_positions=cache.q_projected_positions,
+                q_projected_sample_positions=cache.q_projected_sample_positions,
+                call_q_projected_positions=cache.q_projected_positions - prev_q_pos,
+                call_q_projected_sample_positions=(
+                    cache.q_projected_sample_positions - prev_q_sample_pos
+                ),
+                call_backfill_kv_positions=cache.backfill_kv_positions - prev_bf_pos,
+                cumulative_active_concept_steps=cache.cumulative_active_concept_steps,
+                cumulative_memory_query_count=cache.cumulative_memory_query_count,
+                allocated_kv_positions=cache.allocated_kv_positions(),
+                allocated_kv_bytes=cache.allocated_kv_bytes(),
+                logical_kv_bytes=cache.logical_kv_bytes(),
+                cache=cache,
+                applied_use_adaptive_halting=True,
+                applied_physical_early_exit=True,
+            )
         except BaseException:
+            cache._restore_buffers(snap_bufs)
             cache._restore_metadata(snap_meta)
             raise
-
-        cache_loops = max_exec
-        if self.num_core_layers > 0:
-            for k in range(self.max_loops):
-                if cache.filled_len(k, 0) > 0:
-                    cache_loops = max(cache_loops, k + 1)
-        step_cache_lens = cache.per_step_cache_lengths(cache_loops)
-        total_kv_pos = sum(step_cache_lens)
-
-        return RecurrentOutput(
-            latent_out=torch.cat(out_latents, dim=1) if out_latents else z0_clean,
-            step_probs=(
-                torch.cat(out_probs, dim=1)
-                if out_probs
-                else torch.zeros(bsz, 0, self.max_loops, device=device, dtype=dtype)
-            ),
-            expected_steps=(
-                torch.cat(out_expected, dim=1)
-                if out_expected
-                else torch.zeros(bsz, 0, device=device, dtype=dtype)
-            ),
-            executed_steps=max_exec,
-            mem_balance_loss=torch.zeros((), device=device, dtype=dtype),
-            last_retrieved_indices=(
-                torch.cat(all_indices, dim=1) if all_indices else None
-            ),
-            active_concept_steps=total_active_steps,
-            memory_query_count=total_mem_queries,
-            per_step_active_counts=per_step_active[:max_exec],
-            per_step_cache_lengths=step_cache_lens,
-            total_kv_cache_positions=total_kv_pos,
-            backfill_kv_positions=cache.backfill_kv_positions,
-            q_projected_positions=cache.q_projected_positions,
-            q_projected_sample_positions=cache.q_projected_sample_positions,
-            call_q_projected_positions=cache.q_projected_positions - prev_q_pos,
-            call_q_projected_sample_positions=(
-                cache.q_projected_sample_positions - prev_q_sample_pos
-            ),
-            call_backfill_kv_positions=cache.backfill_kv_positions - prev_bf_pos,
-            cumulative_active_concept_steps=cache.cumulative_active_concept_steps,
-            cumulative_memory_query_count=cache.cumulative_memory_query_count,
-            allocated_kv_positions=cache.allocated_kv_positions(),
-            allocated_kv_bytes=cache.allocated_kv_bytes(),
-            logical_kv_bytes=cache.logical_kv_bytes(),
-            cache=cache,
-        )

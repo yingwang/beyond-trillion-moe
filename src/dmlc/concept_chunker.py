@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .memory import _cap_rms_last_dim
+from .memory import _cap_rms_last_dim, _guard_no_grad_autocast_cache
 from .recurrent_core import RMSNorm, SwiGLUFFN
 
 
@@ -59,10 +59,11 @@ class CausalLocalEncoder(nn.Module):
         self.norm = RMSNorm(d_local)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        h = self.tok_emb(input_ids)
-        for blk in self.blocks:
-            h = blk(h)
-        return self.norm(h)
+        with _guard_no_grad_autocast_cache():
+            h = self.tok_emb(input_ids)
+            for blk in self.blocks:
+                h = blk(h)
+            return self.norm(h)
 
 
 def compute_concept_end_positions(b_hard: torch.Tensor) -> torch.Tensor:
@@ -167,6 +168,15 @@ class ConceptSpanPooler(nn.Module):
             valid_mask: [B, C_max] boolean mask for valid chunks per sample.
             chunk_counts: [B] integer count of closed chunks per sample.
         """
+        with _guard_no_grad_autocast_cache():
+            return self._forward_pooler_impl(u=u, b_hard=b_hard, b_st=b_st)
+
+    def _forward_pooler_impl(
+        self,
+        u: torch.Tensor,
+        b_hard: torch.Tensor,
+        b_st: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_t, _ = u.shape
         device = u.device
         dtype = u.dtype
@@ -327,6 +337,12 @@ class EntropyDynamicChunker(nn.Module):
         self, input_ids: torch.Tensor, u: torch.Tensor
     ) -> ChunkingOutput:
         """Detect causal surprisal spikes in x_{1:T} and pack spans into concept vectors."""
+        with _guard_no_grad_autocast_cache():
+            return self._forward_chunker_impl(input_ids=input_ids, u=u)
+
+    def _forward_chunker_impl(
+        self, input_ids: torch.Tensor, u: torch.Tensor
+    ) -> ChunkingOutput:
         bsz, seq_t, _ = u.shape
         device = u.device
         dtype = u.dtype
@@ -486,16 +502,18 @@ class LatentWorldPredictor(nn.Module):
 
     def predict_deterministic(self, context_h: torch.Tensor) -> torch.Tensor:
         """Predict next-chunk concept Z_hat_{c+1} from recurrent context h_c with bounded residual RMS."""
-        delta = _cap_rms_last_dim(self.det_mlp(self.det_norm(context_h)), max_rms=8.0)
-        return context_h + delta
+        with _guard_no_grad_autocast_cache():
+            delta = _cap_rms_last_dim(self.det_mlp(self.det_norm(context_h)), max_rms=8.0)
+            return context_h + delta
 
     def predict_velocity(
         self, z_tau: torch.Tensor, tau: torch.Tensor, context_h: torch.Tensor
     ) -> torch.Tensor:
         """Predict flow-matching velocity field v_psi(z_tau, tau | context_h)."""
-        t_feat = self.time_emb(tau)
-        inp = torch.cat([z_tau, t_feat, context_h], dim=-1)
-        return self.vel_net(inp)
+        with _guard_no_grad_autocast_cache():
+            t_feat = self.time_emb(tau)
+            inp = torch.cat([z_tau, t_feat, context_h], dim=-1)
+            return self.vel_net(inp)
 
     @torch.no_grad()
     def sample_next_concept_ode(
@@ -725,15 +743,16 @@ class SymbolicResidualDecoder(nn.Module):
         b_hard: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Decode exact token logits fusing macro-concept guidance and symbolic skip u_local."""
-        z_up = self.upsample_concepts_causally(pred_next_z, b_hard)  # [B, T, d_model]
-        gamma, beta, delta = self.film_proj(z_up).chunk(3, dim=-1)
-        v = (1.0 + torch.tanh(gamma)) * self.u_norm(u_local) + beta + delta
+        with _guard_no_grad_autocast_cache():
+            z_up = self.upsample_concepts_causally(pred_next_z, b_hard)  # [B, T, d_model]
+            gamma, beta, delta = self.film_proj(z_up).chunk(3, dim=-1)
+            v = (1.0 + torch.tanh(gamma)) * self.u_norm(u_local) + beta + delta
 
-        for layer in self.layers:
-            v = layer(v, u_skip=u_local)
+            for layer in self.layers:
+                v = layer(v, u_skip=u_local)
 
-        logits = self.vocab_head(self.final_norm(v))
-        return logits, z_up
+            logits = self.vocab_head(self.final_norm(v))
+            return logits, z_up
 
     def forward_step(
         self,
@@ -742,14 +761,15 @@ class SymbolicResidualDecoder(nn.Module):
         kv_caches: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
         """Single-token incremental decode step with bounded O(L_dec * W) KV cache."""
-        gamma, beta, delta = self.film_proj(macro_z_step).chunk(3, dim=-1)
-        v = (1.0 + torch.tanh(gamma)) * self.u_norm(u_step) + beta + delta
+        with _guard_no_grad_autocast_cache():
+            gamma, beta, delta = self.film_proj(macro_z_step).chunk(3, dim=-1)
+            v = (1.0 + torch.tanh(gamma)) * self.u_norm(u_step) + beta + delta
 
-        next_caches: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        for idx, layer in enumerate(self.layers):
-            layer_cache = kv_caches[idx] if kv_caches is not None else None
-            v, updated_cache = layer.forward_step(v, u_step=u_step, kv_cache=layer_cache)
-            next_caches.append(updated_cache)
+            next_caches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for idx, layer in enumerate(self.layers):
+                layer_cache = kv_caches[idx] if kv_caches is not None else None
+                v, updated_cache = layer.forward_step(v, u_step=u_step, kv_cache=layer_cache)
+                next_caches.append(updated_cache)
 
-        logits = self.vocab_head(self.final_norm(v))
-        return logits, next_caches
+            logits = self.vocab_head(self.final_norm(v))
+            return logits, next_caches

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .concept_chunker import (
     CausalLocalEncoder,
@@ -21,7 +23,11 @@ from .losses import (
     DMLCCompositeLoss,
     evaluate_pre_answer_hit_rate,
 )
-from .memory import EntitySlotRegistry, ProductKeyExternalMemory
+from .memory import (
+    EntitySlotRegistry,
+    ProductKeyExternalMemory,
+    _guard_no_grad_autocast_cache,
+)
 from .recurrent_core import LoopedReasoningCore
 
 
@@ -195,6 +201,28 @@ class BeyondMoEModel(nn.Module):
             physical_early_exit: Optional explicit physical outer-loop break control.
         """
         # 1. Causal local token encoding & dynamic entropy chunking
+        with _guard_no_grad_autocast_cache():
+            return self._forward_model_impl(
+                input_ids=input_ids,
+                slot_overrides=slot_overrides,
+                allow_early_exit=allow_early_exit,
+                target_slots=target_slots,
+                fact_target_positions=fact_target_positions,
+                use_adaptive_halting=use_adaptive_halting,
+                physical_early_exit=physical_early_exit,
+            )
+
+    def _forward_model_impl(
+        self,
+        input_ids: torch.Tensor,
+        slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        allow_early_exit: Optional[bool] = None,
+        target_slots: Optional[torch.Tensor] = None,
+        fact_target_positions: Optional[torch.Tensor] = None,
+        use_adaptive_halting: Optional[bool] = None,
+        physical_early_exit: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        # 1. Causal local token encoding & dynamic entropy chunking
         u_local = self.local_encoder(input_ids)  # [B, T, d_local]
         chunk_out = self.chunker(input_ids, u_local)
 
@@ -256,17 +284,42 @@ class BeyondMoEModel(nn.Module):
         ov_hit_rate = raw_hit_rate if ((not is_unassisted) and has_targets) else None
 
         applied_pos = (
-            fact_target_positions.to(device=device)
+            fact_target_positions.detach().to(device=device).clone()
             if fact_target_positions is not None
             else None
         )
-        applied_ee = (
-            torch.full(
-                (bsz, 1), bool(allow_early_exit), dtype=torch.bool, device=device
-            )
-            if allow_early_exit is not None
+        applied_slots = (
+            target_slots.detach().to(device=device, dtype=torch.long).clone()
+            if target_slots is not None
             else None
         )
+        eff_target_src = (
+            target_slots
+            if target_slots is not None
+            else (slot_overrides[0] if slot_overrides is not None else None)
+        )
+        applied_eff_slots = (
+            eff_target_src.detach().to(device=device, dtype=torch.long).clone()
+            if eff_target_src is not None
+            else None
+        )
+        if allow_early_exit is None:
+            applied_ee = None
+        else:
+            actual_ee = (
+                bool(
+                    rec_out.applied_use_adaptive_halting
+                    and rec_out.applied_physical_early_exit
+                )
+                if bool(allow_early_exit)
+                else bool(
+                    rec_out.applied_use_adaptive_halting
+                    or rec_out.applied_physical_early_exit
+                )
+            )
+            applied_ee = torch.full(
+                (bsz, 1), actual_ee, dtype=torch.bool, device=device
+            )
 
         hit_per_sample = (
             raw_hit_mask.float().reshape(bsz, -1).sum(dim=1, keepdim=True)
@@ -285,6 +338,90 @@ class BeyondMoEModel(nn.Module):
         )
         zero_col = torch.zeros((bsz, 1), dtype=torch.float32, device=device)
         inv_b = 1.0 / max(bsz, 1)
+        eff_min = max(min(int(self.cfg.min_chunk_len), int(self.cfg.max_chunk_len)), 1)
+        c_cap = max(seq_t // eff_min, 1)
+        max_loops = int(self.cfg.max_loops)
+        def _row0_batch_pad(t_single: torch.Tensor) -> torch.Tensor:
+            """Place [1, ...] additive sufficient statistic in row 0 of [bsz, ...] tensor."""
+            if bsz <= 1:
+                return t_single
+            z_tail = torch.zeros(
+                (bsz - 1, *t_single.shape[1:]),
+                dtype=t_single.dtype,
+                device=t_single.device,
+            )
+            return torch.cat([t_single, z_tail], dim=0)
+
+        col_active_raw = rec_out.per_step_col_active
+        if col_active_raw is None:
+            col_active_pad = torch.zeros(
+                (bsz, max_loops, c_cap), dtype=torch.bool, device=device
+            )
+        else:
+            cur_c = col_active_raw.size(1)
+            if cur_c < c_cap:
+                col_pad = torch.zeros(
+                    (max_loops, c_cap - cur_c), dtype=torch.bool, device=device
+                )
+                col_1 = torch.cat([col_active_raw, col_pad], dim=1).unsqueeze(0)
+            else:
+                col_1 = col_active_raw[:, :c_cap].unsqueeze(0)
+            col_active_pad = col_1.expand(bsz, -1, -1).contiguous()
+
+        sub_size = int(self.external_memory.sub_size)
+        num_mem_heads = int(self.external_memory.num_heads)
+        p1_sums = _row0_batch_pad(
+            rec_out.per_step_p1_sums.unsqueeze(0)
+            if rec_out.per_step_p1_sums is not None
+            else torch.zeros(
+                (1, max_loops, num_mem_heads, sub_size),
+                dtype=torch.float32,
+                device=device,
+            )
+        )
+        p2_sums = _row0_batch_pad(
+            rec_out.per_step_p2_sums.unsqueeze(0)
+            if rec_out.per_step_p2_sums is not None
+            else torch.zeros(
+                (1, max_loops, num_mem_heads, sub_size),
+                dtype=torch.float32,
+                device=device,
+            )
+        )
+        q_counts = _row0_batch_pad(
+            rec_out.per_step_q_counts.unsqueeze(0)
+            if rec_out.per_step_q_counts is not None
+            else torch.zeros((1, max_loops), dtype=torch.float32, device=device)
+        )
+        addr_sums = _row0_batch_pad(
+            rec_out.per_step_addr_sums.unsqueeze(0)
+            if rec_out.per_step_addr_sums is not None
+            else torch.zeros((1, max_loops), dtype=torch.float32, device=device)
+        )
+        addr_cnts = _row0_batch_pad(
+            rec_out.per_step_addr_counts.unsqueeze(0)
+            if rec_out.per_step_addr_counts is not None
+            else torch.zeros((1, max_loops), dtype=torch.float32, device=device)
+        )
+        kv_elem_bytes = chunk_out.concepts.element_size()
+        if self.reasoning_core.num_core_layers > 0:
+            kv_elem_bytes = F.linear(
+                torch.empty(
+                    0,
+                    self.reasoning_core.d_model,
+                    device=device,
+                    dtype=chunk_out.concepts.dtype,
+                ),
+                self.reasoning_core.layers[0].attn.qkv.weight[:1],
+            ).element_size()
+        kv_bytes_per_sample_col = (
+            2
+            * int(self.reasoning_core.num_core_layers)
+            * int(self.reasoning_core.num_heads)
+            * int(self.reasoning_core.head_dim)
+            * int(kv_elem_bytes)
+        )
+
         parallel_metrics: Dict[str, torch.Tensor] = {
             "batch_ones": torch.ones((bsz, 1), dtype=torch.float32, device=device),
             "token_counts": torch.full(
@@ -308,6 +445,36 @@ class BeyondMoEModel(nn.Module):
                 float(rec_out.memory_query_count) * inv_b,
                 dtype=torch.float32,
                 device=device,
+            ),
+            "q_projected_sample_positions_share": torch.full(
+                (bsz, 1),
+                float(rec_out.q_projected_sample_positions) * inv_b,
+                dtype=torch.float32,
+                device=device,
+            ),
+            "loop_col_active": col_active_pad,
+            "loop_p1_sum": p1_sums,
+            "loop_p2_sum": p2_sums,
+            "loop_q_count": q_counts,
+            "loop_addr_sum": addr_sums,
+            "loop_addr_cnt": addr_cnts,
+            "sub_size": torch.full(
+                (bsz, 1), sub_size, dtype=torch.long, device=device
+            ),
+            "has_core_layers": torch.full(
+                (bsz, 1),
+                self.reasoning_core.num_core_layers > 0,
+                dtype=torch.bool,
+                device=device,
+            ),
+            "kv_bytes_per_sample_col": torch.full(
+                (bsz, 1), kv_bytes_per_sample_col, dtype=torch.long, device=device
+            ),
+            "has_addr_targets": torch.full(
+                (bsz, 1), eff_target_src is not None, dtype=torch.bool, device=device
+            ),
+            "mem_zero_anchor": _row0_batch_pad(
+                (rec_out.mem_balance_loss * 0.0).reshape(1, 1)
             ),
             "natural_hit_numer": hit_per_sample if (is_unassisted and has_targets) else zero_col,
             "natural_hit_denom": hit_cnt_per_sample if (is_unassisted and has_targets) else zero_col,
@@ -341,6 +508,8 @@ class BeyondMoEModel(nn.Module):
             "pre_answer_concept_mask": pre_answer_concept_mask,
             "applied_fact_target_positions": applied_pos,
             "applied_allow_early_exit": applied_ee,
+            "applied_target_slots": applied_slots,
+            "applied_effective_target_slots": applied_eff_slots,
             "chunk_counts": chunk_out.chunk_counts,
             "closed_token_counts": chunk_out.closed_token_counts,
             "closed_chunk_mean_len": chunk_out.closed_chunk_mean_len,
@@ -432,6 +601,14 @@ class DMLCDataParallelAdapter(nn.Module):
         super().__init__()
         self.model = model
 
+    @property
+    def cfg(self) -> BeyondMoEConfig:
+        return self.model.cfg
+
+    @property
+    def external_memory(self) -> ProductKeyExternalMemory:
+        return self.model.external_memory
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -477,44 +654,9 @@ class DMLCDataParallelAdapter(nn.Module):
             .contiguous()
         )
 
-        # Exact eligible-sample weight for sample-averaged addressing loss aggregation
-        valid_mask = out["concept_valid_mask"]
-        pre_mask = out["pre_answer_concept_mask"]
-        if pre_mask is not None:
-            if pre_mask.dim() == 2:
-                sample_elig = (valid_mask.bool() & pre_mask.bool()).any(dim=1)
-            else:
-                sample_elig = (
-                    valid_mask.bool().unsqueeze(-1) & pre_mask.bool()
-                ).reshape(bsz, -1).any(dim=1)
-        else:
-            sample_elig = valid_mask.bool().any(dim=1)
-        addr_sample_weight = float(sample_elig.sum().item())
-
         addr_loss = out["mem_addressing_loss"]
-        if addr_loss is not None:
-            addr_numer = (
-                (addr_loss * addr_sample_weight * inv_b).reshape(1, 1).expand(bsz, 1)
-            )
-            addr_denom = torch.full(
-                (bsz, 1),
-                addr_sample_weight * inv_b,
-                dtype=torch.float32,
-                device=device,
-            )
-            addr_rep = addr_loss.reshape(1, 1).expand(bsz, 1)
-        else:
-            addr_numer = None
-            addr_denom = None
-            addr_rep = None
-
-        bal_weight = max(float(out["active_concept_steps"]), 1.0)
+        addr_rep = addr_loss.reshape(1, 1).expand(bsz, 1) if addr_loss is not None else None
         bal_loss = out["mem_balance_loss"]
-        bal_numer = (bal_loss * bal_weight * inv_b).reshape(1, 1).expand(bsz, 1)
-        bal_denom = torch.full(
-            (bsz, 1), bal_weight * inv_b, dtype=torch.float32, device=device
-        )
-
         pm = out["parallel_metrics"]
         return {
             "logits": out["logits"],
@@ -534,6 +676,8 @@ class DMLCDataParallelAdapter(nn.Module):
             ),
             "applied_fact_target_positions": out["applied_fact_target_positions"],
             "applied_allow_early_exit": out["applied_allow_early_exit"],
+            "applied_target_slots": out["applied_target_slots"],
+            "applied_effective_target_slots": out["applied_effective_target_slots"],
             "chunk_counts": out["chunk_counts"],
             "closed_token_counts": out["closed_token_counts"],
             "closed_chunk_mean_len": torch.full(
@@ -586,12 +730,38 @@ class DMLCDataParallelAdapter(nn.Module):
                 dtype=torch.long,
                 device=device,
             ),
+            "q_projected_sample_positions": pm["q_projected_sample_positions_share"],
+            "call_q_projected_positions": torch.full(
+                (bsz, 1),
+                int(out["call_q_projected_positions"]),
+                dtype=torch.long,
+                device=device,
+            ),
+            "call_q_projected_sample_positions": pm[
+                "q_projected_sample_positions_share"
+            ],
+            "call_backfill_kv_positions": torch.full(
+                (bsz, 1),
+                int(out["call_backfill_kv_positions"]),
+                dtype=torch.long,
+                device=device,
+            ),
+            "cumulative_active_concept_steps": pm["active_concept_steps_share"],
+            "cumulative_memory_query_count": pm["memory_query_count_share"],
+            "allocated_kv_positions": torch.zeros(
+                (bsz, 1), dtype=torch.long, device=device
+            ),
+            "allocated_kv_bytes": torch.zeros(
+                (bsz, 1), dtype=torch.long, device=device
+            ),
+            "logical_kv_bytes": torch.full(
+                (bsz, 1),
+                int(out["logical_kv_bytes"]),
+                dtype=torch.long,
+                device=device,
+            ),
             "mem_balance_loss": bal_loss.reshape(1, 1).expand(bsz, 1),
-            "parallel_bal_loss_numer": bal_numer,
-            "parallel_bal_loss_denom": bal_denom,
             "mem_addressing_loss": addr_rep,
-            "parallel_addr_loss_numer": addr_numer,
-            "parallel_addr_loss_denom": addr_denom,
             "mem_natural_hit_mask": out["mem_natural_hit_mask"],
             "override_assisted_hit_mask": out["override_assisted_hit_mask"],
             "natural_hit_rate": (
@@ -678,30 +848,64 @@ def aggregate_parallel_outputs(
     exec_steps = int(pm["executed_steps"].max().item()) if bsz > 0 else 0
     active_steps = int(round(float(pm["active_concept_steps_share"].sum().item())))
     mem_queries = int(round(float(pm["memory_query_count_share"].sum().item())))
+    q_proj_samples = int(
+        round(float(pm["q_projected_sample_positions_share"].sum().item()))
+    )
 
     step_active_vec = gathered["per_step_active_counts"].sum(dim=0)[:exec_steps]
     per_step_active: List[int] = [
         int(round(float(v.item()))) for v in step_active_vec
     ]
-    step_cache_vec = gathered["per_step_cache_lengths"].max(dim=0).values[:exec_steps]
-    per_step_cache: List[int] = [int(v.item()) for v in step_cache_vec]
 
-    bal_numer = gathered.get("parallel_bal_loss_numer")
-    bal_denom = gathered.get("parallel_bal_loss_denom")
-    if isinstance(bal_numer, torch.Tensor) and isinstance(bal_denom, torch.Tensor):
-        mem_balance = bal_numer.sum() / bal_denom.sum().clamp_min(1.0)
-    else:
-        mem_balance = gathered["mem_balance_loss"].mean()
-
-    addr_numer = gathered.get("parallel_addr_loss_numer")
-    addr_denom = gathered.get("parallel_addr_loss_denom")
-    if isinstance(addr_numer, torch.Tensor) and isinstance(addr_denom, torch.Tensor):
-        if float(addr_denom.sum().item()) > 0.0:
-            mem_addr: Optional[torch.Tensor] = addr_numer.sum() / addr_denom.sum()
+    has_core_layers = bool(pm["has_core_layers"].any().item())
+    col_union = pm["loop_col_active"].any(dim=0)[:exec_steps, :c_actual]
+    per_step_cache: List[int] = []
+    q_proj_pos = 0
+    for k in range(exec_steps):
+        row_k = col_union[k]
+        if has_core_layers and bool(row_k.any().item()):
+            l_k = int(row_k.nonzero(as_tuple=False)[-1].item()) + 1
+            q_k = int(row_k.sum().item())
         else:
-            mem_addr = addr_numer.sum() * 0.0
-    elif gathered.get("mem_addressing_loss") is not None:
-        mem_addr = gathered["mem_addressing_loss"].mean()
+            l_k = 0
+            q_k = 0
+        per_step_cache.append(l_k)
+        q_proj_pos += q_k
+    total_kv_cache_pos = sum(per_step_cache)
+    backfill_kv_pos = max(total_kv_cache_pos - q_proj_pos, 0)
+    kv_bytes_per_sample_col = (
+        int(pm["kv_bytes_per_sample_col"].max().item()) if bsz > 0 else 0
+    )
+    logical_kv_bytes = bsz * kv_bytes_per_sample_col * total_kv_cache_pos
+
+    p1_total = pm["loop_p1_sum"].sum(dim=0)  # [K_max, H_m, M]
+    p2_total = pm["loop_p2_sum"].sum(dim=0)  # [K_max, H_m, M]
+    q_cnt_total = pm["loop_q_count"].sum(dim=0)  # [K_max]
+    sub_size = int(pm["sub_size"].max().item()) if bsz > 0 else 1
+    log_m = math.log(max(sub_size, 1))
+    bal_terms: List[torch.Tensor] = []
+    for k in range(p1_total.size(0)):
+        q_k_cnt = q_cnt_total[k]
+        if float(q_k_cnt.item()) > 0.0:
+            mean_p1 = p1_total[k] / q_k_cnt
+            mean_p2 = p2_total[k] / q_k_cnt
+            ent_1 = -(mean_p1 * (mean_p1.clamp_min(1e-8)).log()).sum(dim=-1).mean()
+            ent_2 = -(mean_p2 * (mean_p2.clamp_min(1e-8)).log()).sum(dim=-1).mean()
+            bal_terms.append((log_m - 0.5 * (ent_1 + ent_2)).clamp_min(0.0))
+    if bal_terms:
+        mem_balance = torch.stack(bal_terms).mean()
+    else:
+        mem_balance = pm["mem_zero_anchor"].sum() * 0.0
+
+    addr_sum_total = pm["loop_addr_sum"].sum(dim=0)  # [K_max]
+    addr_cnt_total = pm["loop_addr_cnt"].sum(dim=0)  # [K_max]
+    active_addr_k = addr_cnt_total > 0.0
+    if bool(active_addr_k.any().item()):
+        mem_addr: Optional[torch.Tensor] = (
+            addr_sum_total[active_addr_k] / addr_cnt_total[active_addr_k]
+        ).mean()
+    elif bool(pm["has_addr_targets"].any().item()):
+        mem_addr = (addr_sum_total.sum() + pm["mem_zero_anchor"].sum()) * 0.0
     else:
         mem_addr = None
 
@@ -715,8 +919,17 @@ def aggregate_parallel_outputs(
         total_closed_tokens / total_chunks if total_chunks > 0.0 else 0.0
     )
     mean_tail_len = total_tail / max(bsz, 1)
-    comp_ratio = total_tokens / max(total_chunks, 1.0)
-    eff_comp_ratio = total_tokens / max(float(total_backbone), 1.0)
+    total_macro_spans = float(
+        (gathered["chunk_counts"].long() + (gathered["tail_len"] > 0).long())
+        .sum()
+        .item()
+    )
+    eff_comp_ratio = (
+        total_tokens / total_macro_spans
+        if (total_tokens > 0.0 and total_macro_spans > 0.0)
+        else 0.0
+    )
+    comp_ratio = closed_mean_len if total_chunks > 0.0 else eff_comp_ratio
 
     res = dict(gathered)
     res.update(
@@ -741,13 +954,18 @@ def aggregate_parallel_outputs(
             "memory_query_count": mem_queries,
             "per_step_active_counts": per_step_active,
             "per_step_cache_lengths": per_step_cache,
-            "total_kv_cache_positions": sum(per_step_cache),
-            "backfill_kv_positions": int(
-                gathered["backfill_kv_positions"].max().item()
-            ),
-            "q_projected_positions": int(
-                gathered["q_projected_positions"].max().item()
-            ),
+            "total_kv_cache_positions": total_kv_cache_pos,
+            "backfill_kv_positions": backfill_kv_pos,
+            "q_projected_positions": q_proj_pos,
+            "q_projected_sample_positions": q_proj_samples,
+            "call_q_projected_positions": q_proj_pos,
+            "call_q_projected_sample_positions": q_proj_samples,
+            "call_backfill_kv_positions": backfill_kv_pos,
+            "cumulative_active_concept_steps": active_steps,
+            "cumulative_memory_query_count": mem_queries,
+            "allocated_kv_positions": 0,
+            "allocated_kv_bytes": 0,
+            "logical_kv_bytes": logical_kv_bytes,
             "mem_balance_loss": mem_balance,
             "mem_addressing_loss": mem_addr,
             "natural_hit_rate": _ratio_or_none(
@@ -794,6 +1012,14 @@ class DMLCJointDDPModule(nn.Module):
         self.criterion = criterion
         self.cf_perturber = cf_perturber
         self.cf_weight = float(cf_weight)
+
+    @property
+    def cfg(self) -> BeyondMoEConfig:
+        return self.model.cfg
+
+    @property
+    def external_memory(self) -> ProductKeyExternalMemory:
+        return self.model.external_memory
 
     def forward(
         self,
@@ -853,6 +1079,20 @@ class DMLCJointDDPModule(nn.Module):
         for p in self.parameters():
             if p.requires_grad and p is not sparse_val_weight and p.numel() > 0:
                 param_anchor = param_anchor + p.reshape(-1)[0].float() * 0.0
+        if (
+            sparse_val_weight is not None
+            and sparse_val_weight.requires_grad
+            and sparse_val_weight.numel() > 0
+        ):
+            zero_slot = torch.zeros(1, dtype=torch.long, device=sparse_val_weight.device)
+            sparse_anchor = (
+                F.embedding(zero_slot, sparse_val_weight, sparse=True)
+                .float()
+                .sum()
+                .to(device=input_ids.device)
+                * 0.0
+            )
+            param_anchor = param_anchor + sparse_anchor
         total_loss = raw_loss + param_anchor.to(dtype=raw_loss.dtype)
 
         return {

@@ -9,6 +9,7 @@ counterfactual slot overrides.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
@@ -16,6 +17,36 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@contextlib.contextmanager
+def _guard_no_grad_autocast_cache() -> Iterator[None]:
+    """Disable autocast weight caching during no-grad/inference forwards.
+
+    Prevents a no-grad forward pass inside an outer torch.autocast(..., cache_enabled=True)
+    scope from populating the thread-local AMP cache with detached low-precision weight casts
+    that would otherwise sever parameter gradients on subsequent training forwards.
+    """
+    if (
+        (not torch.is_grad_enabled())
+        and torch.is_autocast_cache_enabled()
+        and (torch.is_autocast_enabled() or torch.is_autocast_cpu_enabled())
+    ):
+        torch.set_autocast_cache_enabled(False)
+        try:
+            yield
+        finally:
+            torch.set_autocast_cache_enabled(True)
+    else:
+        yield
+
+
+def _bump_memory_generation_post_hook(
+    module: nn.Module, _incompatible_keys: object
+) -> None:
+    """Module-level picklable post-hook bumping external memory generation on load."""
+    if hasattr(module, "bump_memory_generation"):
+        module.bump_memory_generation()
 
 
 def _cap_rms_last_dim(
@@ -56,6 +87,10 @@ class MemoryOutput:
     natural_hit_mask: Optional[torch.Tensor] = None  # [B_orig, S_ov] pre-override natural hits
     active_queries: int = 0  # actual valid concept queries executed
     eligible_addressing_queries: int = 0  # causal pre-answer query-target pairs evaluated
+    p1_sum: Optional[torch.Tensor] = None  # [H_m, M] float32 sub-key 1 probability sum
+    p2_sum: Optional[torch.Tensor] = None  # [H_m, M] float32 sub-key 2 probability sum
+    addressing_nll_sum: Optional[torch.Tensor] = None  # scalar float32 sum of per-sample NLLs
+    eligible_addressing_samples: int = 0  # count of samples with >=1 eligible addressing query
 
 
 class EntitySlotRegistry:
@@ -226,9 +261,31 @@ class ProductKeyExternalMemory(nn.Module):
         # Gated write-back projection into the reasoning backbone residual stream
         self.out_proj = nn.Linear(d_value, d_model, bias=False)
         self.gate_alpha = nn.Parameter(torch.tensor(0.5))
+        self._memory_generation: int = 0
+        self.register_load_state_dict_post_hook(_bump_memory_generation_post_hook)
+
+    def bump_memory_generation(self) -> None:
+        """Increment explicit memory generation counter for stream cache invalidation."""
+        self._memory_generation = int(getattr(self, "_memory_generation", 0)) + 1
+
+    def _validate_slot_indices(self, indices: torch.Tensor, name: str) -> None:
+        """Validate that slot indices are integer-typed and strictly in [0, num_slots - 1]."""
+        if indices.is_floating_point() or indices.is_complex() or indices.dtype == torch.bool:
+            raise TypeError(
+                f"{name} must be an integer slot-index tensor, got dtype={indices.dtype}."
+            )
+        if indices.device.type != "meta" and indices.numel() > 0:
+            min_idx = int(indices.min().item())
+            max_idx = int(indices.max().item())
+            if min_idx < 0 or max_idx >= self.num_slots:
+                raise ValueError(
+                    f"{name} contains out-of-range slot index in [{min_idx}, {max_idx}]; "
+                    f"valid range is [0, {self.num_slots - 1}]."
+                )
 
     def _apply(self, fn, *args, **kwargs):  # type: ignore[no-untyped-def]
         """Keep value_bank resident on host CPU across model.to(device) migrations."""
+        self.bump_memory_generation()
         if self.offload_values_to_cpu and "value_bank" in self._modules:
             vb = self._modules.pop("value_bank")
             try:
@@ -272,6 +329,10 @@ class ProductKeyExternalMemory(nn.Module):
             row_idx = coal.indices()[0]
             row_vals = coal.values()
             if row_idx.numel() > 0:
+                nz = row_vals.abs().amax(dim=-1) > 0
+                row_idx = row_idx[nz]
+                row_vals = row_vals[nz]
+            if row_idx.numel() > 0:
                 if weight_decay != 0.0:
                     cur_rows = weight.index_select(0, row_idx)
                     weight.index_copy_(0, row_idx, cur_rows * (1.0 - lr * weight_decay))
@@ -288,6 +349,8 @@ class ProductKeyExternalMemory(nn.Module):
                 weight.index_add_(0, row_idx, row_vals, alpha=-lr)
             updated = int(row_idx.numel())
 
+        if updated > 0:
+            self.bump_memory_generation()
         if clear_grad:
             self.value_bank.weight.grad = None
         return updated
@@ -297,12 +360,18 @@ class ProductKeyExternalMemory(nn.Module):
         self, slot_indices: torch.Tensor, new_values: torch.Tensor
     ) -> None:
         """Zero-shot fact update in external memory without touching dense weights."""
+        self._validate_slot_indices(slot_indices, "slot_indices")
         target_device = self.value_bank.weight.device
         idx = slot_indices.reshape(-1).to(device=target_device, dtype=torch.long)
         vals = new_values.reshape(-1, self.d_value).to(
             device=target_device, dtype=self.value_bank.weight.dtype
         )
+        if idx.numel() != vals.size(0):
+            raise ValueError(
+                f"slot_indices count ({idx.numel()}) must match new_values rows ({vals.size(0)})."
+            )
         self.value_bank.weight.index_copy_(0, idx, vals)
+        self.bump_memory_generation()
 
     def _gather_values_flat(
         self,
@@ -338,7 +407,7 @@ class ProductKeyExternalMemory(nn.Module):
 
         return fetched
 
-    def _compute_factorized_addressing(
+    def _compute_factorized_addressing_with_stats(
         self,
         scores_1: torch.Tensor,
         scores_2: torch.Tensor,
@@ -346,20 +415,9 @@ class ProductKeyExternalMemory(nn.Module):
         batch_row_ids: torch.Tensor,
         target_slots: torch.Tensor,
         query_target_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute exact O(sqrt(N_mem)) factorized addressing NLL and natural hit mask.
-
-        Args:
-            scores_1: [N_valid, H_m, M] first sub-key inner products (float32).
-            scores_2: [N_valid, H_m, M] second sub-key inner products (float32).
-            nat_indices: [N_valid, H_m, K] unassisted natural top-k retrieved indices.
-            batch_row_ids: [N_valid] batch index in [0, B_orig - 1] for each valid query.
-            target_slots: [B_orig, S_ov] target global slot indices.
-            query_target_mask: Optional [N_valid, S_ov] causal pre-answer eligibility mask.
-        Returns:
-            addressing_loss: scalar non-negative factorized NLL over eligible queries & heads.
-            natural_hit_mask: [B_orig, S_ov] boolean mask of pre-override natural hits.
-        """
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Compute exact O(sqrt(N_mem)) factorized addressing NLL, hit mask, sum, and sample count."""
+        self._validate_slot_indices(target_slots, "target_slots")
         num_valid = scores_1.size(0)
         orig_bsz, num_ov = target_slots.shape
         q_targets = target_slots.index_select(0, batch_row_ids)  # [N_valid, S_ov]
@@ -381,8 +439,8 @@ class ProductKeyExternalMemory(nn.Module):
         log_p1 = F.log_softmax(scores_1 / sub_scale, dim=-1)  # [N_valid, H_m, M]
         log_p2 = F.log_softmax(scores_2 / sub_scale, dim=-1)
 
-        t_i1 = (q_targets // self.sub_size).clamp(0, self.sub_size - 1)
-        t_i2 = (q_targets % self.sub_size).clamp(0, self.sub_size - 1)
+        t_i1 = q_targets // self.sub_size
+        t_i2 = q_targets % self.sub_size
         idx1 = t_i1.unsqueeze(1).expand(num_valid, self.num_heads, num_ov)
         idx2 = t_i2.unsqueeze(1).expand(num_valid, self.num_heads, num_ov)
         joint_log_p = log_p1.gather(-1, idx1) + log_p2.gather(-1, idx2)  # [N_valid, H_m, S_ov]
@@ -417,10 +475,33 @@ class ProductKeyExternalMemory(nn.Module):
             if target_nlls_b:
                 per_batch_nlls.append(torch.stack(target_nlls_b).mean())
 
-        if per_batch_nlls:
-            addr_loss = torch.stack(per_batch_nlls).mean()
+        elig_samples = len(per_batch_nlls)
+        if elig_samples > 0:
+            addr_nll_sum = torch.stack(per_batch_nlls).sum()
+            addr_loss = addr_nll_sum / float(elig_samples)
         else:
-            addr_loss = scores_1.sum() * 0.0
+            addr_nll_sum = scores_1.sum() * 0.0
+            addr_loss = addr_nll_sum
+        return addr_loss, natural_hit_mask, addr_nll_sum, elig_samples
+
+    def _compute_factorized_addressing(
+        self,
+        scores_1: torch.Tensor,
+        scores_2: torch.Tensor,
+        nat_indices: torch.Tensor,
+        batch_row_ids: torch.Tensor,
+        target_slots: torch.Tensor,
+        query_target_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute exact O(sqrt(N_mem)) factorized addressing NLL and natural hit mask."""
+        addr_loss, natural_hit_mask, _, _ = self._compute_factorized_addressing_with_stats(
+            scores_1=scores_1,
+            scores_2=scores_2,
+            nat_indices=nat_indices,
+            batch_row_ids=batch_row_ids,
+            target_slots=target_slots,
+            query_target_mask=query_target_mask,
+        )
         return addr_loss, natural_hit_mask
 
     def compute_addressing_loss(
@@ -451,19 +532,35 @@ class ProductKeyExternalMemory(nn.Module):
         unpacked_query_layout: Optional[Tuple[int, int, torch.Tensor]] = None,
         addressing_mask: Optional[torch.Tensor] = None,
     ) -> MemoryOutput:
-        """Retrieve top-k sparse external facts in O(sqrt(N_mem)) over valid positions only.
+        with _guard_no_grad_autocast_cache():
+            return self._forward_impl(
+                hidden_states=hidden_states,
+                valid_mask=valid_mask,
+                slot_overrides=slot_overrides,
+                target_slots=target_slots,
+                query_batch_indices=query_batch_indices,
+                include_override_candidates=include_override_candidates,
+                unpacked_query_layout=unpacked_query_layout,
+                addressing_mask=addressing_mask,
+            )
 
-        Args:
-            hidden_states: [B, C, d_model] concept latent representations.
-            valid_mask: Optional [B, C] boolean mask of valid (non-padded) concepts.
-            slot_overrides: Optional counterfactual per-batch dynamic slot table (idx, val).
-            target_slots: Optional [B_orig, S_ov] target slots for factorized addressing loss.
-            query_batch_indices: Optional [B, C] original batch indices when active concepts
-                are packed across a batch into [1, N_active, d_model].
-            include_override_candidates: Optional override for candidate union during training.
-            unpacked_query_layout: Optional (orig_bsz, orig_seq_c, flat_pos) so retrieved_indices
-                preserves [orig_bsz, orig_seq_c, H_m, top_k] batch indexing (-1 at inactive rows).
-        """
+    def _forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        target_slots: Optional[torch.Tensor] = None,
+        query_batch_indices: Optional[torch.Tensor] = None,
+        include_override_candidates: Optional[bool] = None,
+        unpacked_query_layout: Optional[Tuple[int, int, torch.Tensor]] = None,
+        addressing_mask: Optional[torch.Tensor] = None,
+    ) -> MemoryOutput:
+        """Retrieve top-k sparse external facts in O(sqrt(N_mem)) over valid positions only."""
+        if target_slots is not None:
+            self._validate_slot_indices(target_slots, "target_slots")
+        if slot_overrides is not None:
+            self._validate_slot_indices(slot_overrides[0], "slot_overrides[0]")
+
         bsz, seq_c, _ = hidden_states.shape
         device = hidden_states.device
         dtype = hidden_states.dtype
@@ -548,8 +645,10 @@ class ProductKeyExternalMemory(nn.Module):
         # Sub-key utilization balance loss computed strictly over valid queries
         p1 = F.softmax(scores_1 / math.sqrt(self.d_sub), dim=-1)
         p2 = F.softmax(scores_2 / math.sqrt(self.d_sub), dim=-1)
-        mean_p1 = p1.mean(dim=0)  # [H_m, M]
-        mean_p2 = p2.mean(dim=0)
+        p1_sum = p1.sum(dim=0)  # [H_m, M]
+        p2_sum = p2.sum(dim=0)
+        mean_p1 = p1_sum / float(num_valid)
+        mean_p2 = p2_sum / float(num_valid)
         log_m = math.log(self.sub_size)
         ent_1 = -(mean_p1 * (mean_p1.clamp_min(1e-8)).log()).sum(dim=-1).mean()
         ent_2 = -(mean_p2 * (mean_p2.clamp_min(1e-8)).log()).sum(dim=-1).mean()
@@ -575,7 +674,9 @@ class ProductKeyExternalMemory(nn.Module):
 
         addressing_loss: Optional[torch.Tensor] = None
         natural_hit_mask: Optional[torch.Tensor] = None
+        addressing_nll_sum: Optional[torch.Tensor] = None
         eligible_addr_count = 0
+        eligible_addr_samples = 0
         if eff_targets is not None:
             num_ov_t = eff_targets.size(1)
             q_target_mask: Optional[torch.Tensor] = None
@@ -603,7 +704,12 @@ class ProductKeyExternalMemory(nn.Module):
             else:
                 eligible_addr_count = num_valid * num_ov_t
 
-            addressing_loss, natural_hit_mask = self._compute_factorized_addressing(
+            (
+                addressing_loss,
+                natural_hit_mask,
+                addressing_nll_sum,
+                eligible_addr_samples,
+            ) = self._compute_factorized_addressing_with_stats(
                 scores_1=scores_1,
                 scores_2=scores_2,
                 nat_indices=nat_indices,
@@ -745,4 +851,8 @@ class ProductKeyExternalMemory(nn.Module):
             natural_hit_mask=natural_hit_mask,
             active_queries=num_valid,
             eligible_addressing_queries=eligible_addr_count,
+            p1_sum=p1_sum,
+            p2_sum=p2_sum,
+            addressing_nll_sum=addressing_nll_sum,
+            eligible_addressing_samples=eligible_addr_samples,
         )

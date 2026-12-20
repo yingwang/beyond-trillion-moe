@@ -2553,3 +2553,691 @@ def test_r4_p4_tracked_seeds_19_29_and_held_out_seed_39_regression() -> None:
         assert base_ok == 4
         assert flips >= 3
         assert kept == 12
+
+
+def test_r5_p1_wrapper_immutability_unwrap_and_cf_branch_validation() -> None:
+    """R5-P1/P2: Wrapper immutability, _unwrap_model slot parity, slot bounds, and CF base_out validation."""
+    import pytest
+
+    torch.manual_seed(501)
+    cfg = BeyondMoEConfig(
+        vocab_size=32,
+        d_local=32,
+        d_model=48,
+        local_enc_layers=1,
+        local_dec_layers=1,
+        symbolic_window_size=2,
+        min_chunk_len=2,
+        max_chunk_len=2,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=2,
+        mem_heads=1,
+        mem_d_query=24,
+        mem_d_value=32,
+        sub_codebook_size=8,
+        mem_top_k0=4,
+        mem_top_k=2,
+    )
+    m = BeyondMoEModel(cfg).eval()
+    x = torch.tensor([[4, 10, 11, 12, 20, 1], [5, 10, 11, 12, 21, 1]], dtype=torch.long)
+
+    # 1. _unwrap_model through DMLCDataParallelAdapter and nn.DataParallel preserves default 64-slot registry
+    dp_adapter = DMLCDataParallelAdapter(m).eval()
+    dp_wrapped = nn.DataParallel(dp_adapter)
+    cf_direct = CounterfactualFactPerturber(cfg.vocab_size, cfg.mem_d_value)
+    p_base = torch.full((2,), 3, dtype=torch.long)
+    out_direct = cf_direct(
+        m, x, p_base, randomize_derangement=False, allow_early_exit=False
+    )
+
+    class _AdapterRunner(nn.Module):
+        def __init__(self, wrapped: nn.Module) -> None:
+            super().__init__()
+            self.module = wrapped
+
+        def forward(self, *args: object, **kwargs: object) -> dict[str, object]:
+            return aggregate_parallel_outputs(self.module(*args, **kwargs))
+
+    for wrapped_mod in (_AdapterRunner(dp_adapter), _AdapterRunner(dp_wrapped)):
+        cf_wrap = CounterfactualFactPerturber(cfg.vocab_size, cfg.mem_d_value)
+        cf_wrap.load_state_dict(cf_direct.state_dict())
+        out_wrap = cf_wrap(
+            wrapped_mod, x, p_base, randomize_derangement=False, allow_early_exit=False
+        )
+        assert (out_wrap.total_cf_loss - out_direct.total_cf_loss).abs().item() < 1e-6
+        slots_d = EntitySlotRegistry(num_slots=m.external_memory.num_slots).lookup_from_sequences(x)
+        hit_d = evaluate_pre_answer_hit_rate(
+            m, x, p_base, slots_d, allow_early_exit=False
+        )
+        hit_w = evaluate_pre_answer_hit_rate(
+            wrapped_mod, x, p_base, slots_d, allow_early_exit=False
+        )
+        assert hit_d["pre_answer_natural_hit_rate"] == hit_w["pre_answer_natural_hit_rate"]
+        assert torch.equal(hit_d["mem_natural_hit_mask"], hit_w["mem_natural_hit_mask"])
+
+    # 2. Malicious/buggy wrappers (in-place add_(1), use_adaptive_halting=True override, dropped target_slots)
+    class _InPlaceMutatePosWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.model = inner
+
+        def forward(self, input_ids: torch.Tensor, **kw: object) -> dict[str, object]:
+            pos = kw.get("fact_target_positions")
+            if isinstance(pos, torch.Tensor):
+                pos.add_(1)
+            return self.model(input_ids, **kw)
+
+    class _OverrideAdaptiveHaltingWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.model = inner
+
+        def forward(self, input_ids: torch.Tensor, **kw: object) -> dict[str, object]:
+            return self.model(input_ids, **kw, use_adaptive_halting=True)
+
+    class _DropTargetSlotsWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.model = inner
+
+        def forward(self, input_ids: torch.Tensor, **kw: object) -> dict[str, object]:
+            kw.pop("target_slots", None)
+            return self.model(input_ids, **kw)
+
+    slots = EntitySlotRegistry(num_slots=m.external_memory.num_slots).lookup_from_sequences(x)
+    caller_pos = torch.zeros(2, dtype=torch.long)
+    for bad_wrapper in (
+        _InPlaceMutatePosWrapper(m),
+        _OverrideAdaptiveHaltingWrapper(m),
+        _DropTargetSlotsWrapper(m),
+    ):
+        with pytest.raises(TypeError):
+            evaluate_pre_answer_hit_rate(
+                bad_wrapper, x, caller_pos, slots, allow_early_exit=False
+            )
+        assert caller_pos.tolist() == [0, 0]
+        with pytest.raises(TypeError):
+            cf_direct(
+                bad_wrapper,
+                x,
+                caller_pos,
+                entity_slot_indices=slots,
+                randomize_derangement=False,
+                allow_early_exit=False,
+            )
+        assert caller_pos.tolist() == [0, 0]
+
+    # 3. Out-of-range / non-integer slot validation across memory, short sequences (num_active == 0), and CF
+    with pytest.raises(ValueError):
+        m.external_memory.hot_swap_slots(
+            torch.tensor([64]), torch.randn(1, cfg.mem_d_value)
+        )
+    with pytest.raises(ValueError):
+        m(x[:, :1], target_slots=torch.tensor([[64], [0]]))
+    with pytest.raises(ValueError):
+        m(
+            x,
+            slot_overrides=(
+                torch.tensor([[-1], [0]]),
+                torch.randn(2, 1, cfg.mem_d_value),
+            ),
+        )
+    with pytest.raises(ValueError):
+        evaluate_pre_answer_hit_rate(
+            m, x, p_base, torch.tensor([[64], [0]]), allow_early_exit=False
+        )
+    with pytest.raises(ValueError):
+        cf_direct(
+            m,
+            x,
+            p_base,
+            entity_slot_indices=torch.tensor([[64], [0]]),
+            randomize_derangement=False,
+        )
+
+    # 4. Incomplete base_out rejected; grad_addressing_branch_count distinguishes live vs detached base branch
+    m.train()
+    bad_base_out = m(x, fact_target_positions=p_base, allow_early_exit=False)
+    with pytest.raises((TypeError, ValueError)):
+        cf_direct(
+            m,
+            x,
+            p_base,
+            entity_slot_indices=slots,
+            base_logits=bad_base_out["logits"],
+            base_out=bad_base_out,
+            randomize_derangement=False,
+            allow_early_exit=False,
+        )
+
+    good_base_out = m(
+        x,
+        target_slots=slots,
+        fact_target_positions=p_base,
+        allow_early_exit=False,
+    )
+    stripped_addr_out = dict(good_base_out)
+    stripped_addr_out["mem_addressing_loss"] = None
+    stripped_addr_out["parallel_metrics"] = None
+    with pytest.raises(ValueError):
+        cf_direct(
+            m,
+            x,
+            p_base,
+            entity_slot_indices=slots,
+            base_logits=good_base_out["logits"],
+            base_out=stripped_addr_out,
+            randomize_derangement=False,
+            allow_early_exit=False,
+        )
+    cf_two_live = cf_direct(
+        m,
+        x,
+        p_base,
+        entity_slot_indices=slots,
+        base_logits=good_base_out["logits"],
+        base_out=good_base_out,
+        randomize_derangement=False,
+        allow_early_exit=False,
+    )
+    assert cf_two_live.addressing_branch_count == 2
+    assert cf_two_live.grad_addressing_branch_count == 2
+
+    assert good_base_out["mem_addressing_loss"] is not None
+    cf_detached_base = cf_direct(
+        m,
+        x,
+        p_base,
+        entity_slot_indices=slots,
+        base_logits=good_base_out["logits"].detach(),
+        base_addressing_loss=good_base_out["mem_addressing_loss"].detach(),
+        randomize_derangement=False,
+        allow_early_exit=False,
+    )
+    assert cf_detached_base.addressing_branch_count == 2
+    assert cf_detached_base.grad_addressing_branch_count == 1
+
+    cf_single = cf_direct(
+        m,
+        x,
+        p_base,
+        entity_slot_indices=slots,
+        base_logits=good_base_out["logits"].detach(),
+        randomize_derangement=False,
+        allow_early_exit=False,
+    )
+    assert cf_single.addressing_branch_count == 1
+    assert cf_single.grad_addressing_branch_count == 1
+
+
+def test_r5_p2_dataparallel_exact_single_machine_equivalence_natural_unequal() -> None:
+    """R5-P1-3/P2-1/P2-3/P3: Exact single-machine parity for DMLCDataParallelAdapter on natural unequal chunks."""
+    from unittest.mock import patch
+    from torch.nn.parallel import scatter_gather
+
+    torch.manual_seed(42)
+    cfg = BeyondMoEConfig(
+        vocab_size=32,
+        d_local=32,
+        d_model=48,
+        local_enc_layers=1,
+        local_dec_layers=1,
+        symbolic_window_size=2,
+        min_chunk_len=2,
+        max_chunk_len=2,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=2,
+        mem_heads=1,
+        mem_d_query=24,
+        mem_d_value=32,
+        sub_codebook_size=8,
+        mem_top_k0=4,
+        mem_top_k=2,
+    )
+    m = BeyondMoEModel(cfg).eval()
+    m.cfg.max_chunk_len = m.chunker.max_chunk_len = 4
+    with torch.no_grad():
+        m.reasoning_core.halt_head.bias.fill_(2.4)
+        m.reasoning_core.halt_head.weight.mul_(6.0)
+        m.chunker.boundary_proj.bias.fill_(-0.6)
+    adapter = DMLCDataParallelAdapter(m).eval()
+
+    # Two fixed natural unequal-chunk inputs (no monkeypatching of local_vocab_head) + short edge cases
+    y_unequal_0 = torch.tensor(
+        [
+            [13, 28, 18, 14, 3, 30, 3, 26, 17],
+            [26, 17, 7, 1, 15, 30, 13, 25, 31],
+            [22, 0, 16, 9, 31, 31, 15, 2, 18],
+        ],
+        dtype=torch.long,
+    )
+    y_unequal_14 = torch.tensor(
+        [
+            [22, 30, 2, 12, 6, 0, 17, 20, 15],
+            [10, 28, 24, 16, 4, 5, 13, 13, 18],
+            [4, 17, 10, 23, 11, 18, 20, 28, 27],
+        ],
+        dtype=torch.long,
+    )
+    y_tail_5 = torch.tensor(
+        [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10], [11, 12, 13, 14, 15]], dtype=torch.long
+    )
+    y_short_1 = torch.tensor([[3], [7]], dtype=torch.long)
+
+    cases = [
+        (y_unequal_0, torch.full((3,), 7, dtype=torch.long), torch.tensor([[3], [4], [5]]), True, [3, 2, 2]),
+        (y_unequal_14, torch.full((3,), 7, dtype=torch.long), torch.tensor([[3], [4], [5]]), True, [2, 2, 3]),
+        (y_tail_5, torch.full((3,), 3, dtype=torch.long), torch.tensor([[3], [4], [5]]), False, None),
+        (y_short_1, torch.zeros(2, dtype=torch.long), torch.tensor([[1], [2]]), False, [0, 0]),
+    ]
+
+    for xb, fpos, tslots, early_exit, expected_chunks in cases:
+        ref = m(
+            xb,
+            target_slots=tslots,
+            fact_target_positions=fpos,
+            allow_early_exit=early_exit,
+        )
+        outs = [
+            adapter(
+                xb[sl],
+                target_slots=tslots[sl],
+                fact_target_positions=fpos[sl],
+                allow_early_exit=early_exit,
+            )
+            for sl in (slice(0, 1), slice(1, None))
+        ]
+        with patch.object(
+            scatter_gather.Gather,
+            "apply",
+            side_effect=lambda _dev, dim, *ts: torch.cat(ts, dim=dim),
+        ):
+            g = aggregate_parallel_outputs(
+                scatter_gather.gather(outs, target_device=-1, dim=0)
+            )
+
+        assert set(ref.keys()) == set(g.keys())
+        if expected_chunks is not None:
+            assert ref["chunk_counts"].tolist() == expected_chunks
+        assert torch.equal(ref["chunk_counts"], g["chunk_counts"])
+        assert (g["logits"] - ref["logits"]).abs().amax().item() < 1e-6
+
+        # Batch forwards allocate zero IncrementalLoopKVCache positions/bytes
+        assert ref["allocated_kv_positions"] == 0 and ref["allocated_kv_bytes"] == 0
+        assert g["allocated_kv_positions"] == 0 and g["allocated_kv_bytes"] == 0
+
+        for metric_key in (
+            "compression_ratio",
+            "effective_compression_ratio",
+            "closed_chunk_mean_len",
+            "mean_tail_len",
+        ):
+            assert abs(float(g[metric_key]) - float(ref[metric_key])) < 1e-6
+
+        for exact_key in (
+            "per_step_active_counts",
+            "per_step_cache_lengths",
+            "total_kv_cache_positions",
+            "logical_kv_bytes",
+            "q_projected_positions",
+            "backfill_kv_positions",
+            "active_concept_steps",
+            "memory_query_count",
+        ):
+            assert g[exact_key] == ref[exact_key], f"Mismatch on {exact_key}: {g[exact_key]} vs {ref[exact_key]}"
+
+        # Physical QKV sample positions sum actual per-replica hardware work across sub-batches
+        expected_phys_samples = int(
+            round(
+                sum(
+                    float(rep["q_projected_sample_positions"].sum().item())
+                    for rep in outs
+                )
+            )
+        )
+        assert g["q_projected_sample_positions"] == expected_phys_samples
+        assert g["call_q_projected_sample_positions"] == expected_phys_samples
+
+        # Exact global loss and q_proj gradient parity
+        assert (g["mem_balance_loss"] - ref["mem_balance_loss"]).abs().item() < 1e-6
+        if int(ref["chunk_counts"].sum().item()) > 0:
+            gb_ref = torch.autograd.grad(
+                ref["mem_balance_loss"], m.external_memory.q_proj.weight, retain_graph=True
+            )[0]
+            gb_agg = torch.autograd.grad(
+                g["mem_balance_loss"], m.external_memory.q_proj.weight, retain_graph=True
+            )[0]
+            assert (gb_agg - gb_ref).abs().amax().item() < 1e-5
+
+        if ref["mem_addressing_loss"] is None:
+            assert g["mem_addressing_loss"] is None
+        else:
+            assert g["mem_addressing_loss"] is not None
+            assert (g["mem_addressing_loss"] - ref["mem_addressing_loss"]).abs().item() < 1e-5
+            if ref["mem_addressing_loss"].requires_grad and int(ref["chunk_counts"].sum().item()) > 0:
+                ga_ref = torch.autograd.grad(
+                    ref["mem_addressing_loss"],
+                    m.external_memory.q_proj.weight,
+                    retain_graph=True,
+                )[0]
+                ga_agg = torch.autograd.grad(
+                    g["mem_addressing_loss"],
+                    m.external_memory.q_proj.weight,
+                    retain_graph=True,
+                )[0]
+                assert (ga_agg - ga_ref).abs().amax().item() < 1e-5
+
+
+def _r5_sparse_gloo_ddp_worker(rank: int, world_size: int, port: int) -> None:
+    """Module-level 2-rank Gloo DDP worker verifying mem_sparse=True across modes + single-machine parity."""
+    import os
+    import sys
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if sys.platform == "darwin":
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
+
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        cfg = BeyondMoEConfig(
+            vocab_size=32,
+            d_local=32,
+            d_model=48,
+            local_enc_layers=1,
+            local_dec_layers=1,
+            symbolic_window_size=2,
+            min_chunk_len=2,
+            max_chunk_len=2,
+            num_heads=4,
+            num_core_layers=1,
+            max_loops=2,
+            mem_heads=1,
+            mem_d_query=24,
+            mem_d_value=32,
+            sub_codebook_size=8,
+            mem_top_k0=4,
+            mem_top_k=2,
+            mem_sparse=True,
+        )
+        x_hom = torch.tensor(
+            [[6, 10, 11, 12, 22, 1], [7, 10, 11, 12, 22, 1]], dtype=torch.long
+        )
+        x_het = torch.tensor(
+            [[4, 10, 11, 12, 20, 1], [5, 10, 11, 12, 21, 1]], dtype=torch.long
+        )
+        fact_pos = torch.full((2,), 3, dtype=torch.long)
+
+        def _build_joint(mode: str) -> tuple[DMLCJointDDPModule, EntitySlotRegistry]:
+            torch.manual_seed(1503)
+            mod = BeyondMoEModel(cfg).train()
+            reg = EntitySlotRegistry(
+                num_slots=mod.external_memory.num_slots, slots_per_entity=1
+            )
+            crit = (
+                DMLCCompositeLoss.from_config(cfg)
+                if mode in ("main", "joint")
+                else None
+            )
+            cf = (
+                CounterfactualFactPerturber(
+                    vocab_size=cfg.vocab_size,
+                    d_value=cfg.mem_d_value,
+                    entity_slot_registry=reg,
+                )
+                if mode in ("joint", "cf_only")
+                else None
+            )
+            return DMLCJointDDPModule(mod, criterion=crit, cf_perturber=cf, cf_weight=0.5), reg
+
+        for mode in ("main", "joint", "cf_only"):
+            for find_unused in (False, True):
+                joint_mod, reg = _build_joint(mode)
+                joint_ref, _ = _build_joint(mode)
+                ddp_mod = DDP(joint_mod, find_unused_parameters=find_unused)
+
+                xb = x_hom if rank == 0 else x_het
+                slots = reg.lookup_from_sequences(xb)
+                torch.manual_seed(2000 + rank)
+                out = ddp_mod(
+                    xb,
+                    fact_target_positions=fact_pos,
+                    entity_slot_indices=slots,
+                    randomize_derangement=False,
+                    allow_early_exit=False,
+                )
+                if mode in ("joint", "cf_only") and rank == 0:
+                    assert out["valid_pair_count"] == 0
+                out["loss"].backward()
+
+                # Single-machine reference objective: 0.5 * (L(rank0) + L(rank1))
+                torch.manual_seed(2000 + 0)
+                out_r0 = joint_ref(
+                    x_hom,
+                    fact_target_positions=fact_pos,
+                    entity_slot_indices=reg.lookup_from_sequences(x_hom),
+                    randomize_derangement=False,
+                    allow_early_exit=False,
+                )
+                torch.manual_seed(2000 + 1)
+                out_r1 = joint_ref(
+                    x_het,
+                    fact_target_positions=fact_pos,
+                    entity_slot_indices=reg.lookup_from_sequences(x_het),
+                    randomize_derangement=False,
+                    allow_early_exit=False,
+                )
+                (0.5 * (out_r0["loss"] + out_r1["loss"])).backward()
+
+                for (name, p_ddp), (_, p_ref) in zip(
+                    joint_mod.named_parameters(), joint_ref.named_parameters()
+                ):
+                    if not p_ddp.requires_grad:
+                        assert p_ddp.grad is None and p_ref.grad is None
+                        continue
+                    assert p_ddp.grad is not None and p_ref.grad is not None, f"Missing grad on {name}"
+                    g_ddp = (
+                        p_ddp.grad.coalesce().to_dense().float()
+                        if p_ddp.grad.is_sparse
+                        else p_ddp.grad.detach().float()
+                    )
+                    g_ref = (
+                        p_ref.grad.coalesce().to_dense().float()
+                        if p_ref.grad.is_sparse
+                        else p_ref.grad.detach().float()
+                    )
+                    assert torch.isfinite(g_ddp).all()
+                    # 1) Cross-rank gradient synchronization
+                    g_max = g_ddp.clone()
+                    g_min = g_ddp.clone()
+                    dist.all_reduce(g_max, op=dist.ReduceOp.MAX)
+                    dist.all_reduce(g_min, op=dist.ReduceOp.MIN)
+                    assert (g_max - g_min).abs().amax().item() < 1e-6, f"Rank mismatch on {name}"
+                    # 2) Single-machine reference gradient equivalence
+                    assert (g_ddp - g_ref).abs().amax().item() < 1e-5, f"Single-machine diff on {name}"
+
+                # Verify sparse value bank + dense optimizer step succeed cleanly
+                dense_params = [
+                    p
+                    for n, p in ddp_mod.named_parameters()
+                    if not n.endswith("value_bank.weight")
+                ]
+                opt = torch.optim.AdamW(dense_params, lr=1e-3)
+                opt.step()
+                joint_mod.model.external_memory.step_sparse_value_bank(lr=1e-2)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_r5_p3_sparse_gloo_ddp_and_single_machine_grad_equivalence() -> None:
+    """R5-P1-4/P3: 2-rank Gloo DDP with mem_sparse=True across main/joint/cf_only + single-machine parity."""
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = int(sock.getsockname()[1])
+    mp.spawn(_r5_sparse_gloo_ddp_worker, args=(2, free_port), nprocs=2, join=True)
+
+
+def test_r5_p4_amp_plain_nograd_priming_transactional_streaming_and_page_cap() -> None:
+    """R5-P1-5..P1-9/P2-4: AMP plain no-grad priming, transactional streaming, right-pad BF16, and 45 GiB cap."""
+    import pytest
+    from unittest.mock import patch
+    from dmlc.recurrent_core import CausalConceptSelfAttention
+
+    _has_internal_or_left_padding = (
+        CausalConceptSelfAttention._has_internal_or_left_padding
+    )
+
+    torch.manual_seed(504)
+    cfg = BeyondMoEConfig(
+        vocab_size=32,
+        d_local=32,
+        d_model=48,
+        local_enc_layers=1,
+        local_dec_layers=1,
+        symbolic_window_size=2,
+        min_chunk_len=2,
+        max_chunk_len=2,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=4,
+        mem_heads=1,
+        mem_d_query=24,
+        mem_d_value=32,
+        sub_codebook_size=8,
+        mem_top_k0=4,
+        mem_top_k=2,
+    )
+    m = BeyondMoEModel(cfg).train()
+    crit = DMLCCompositeLoss.from_config(cfg)
+    x = torch.tensor([[4, 10, 11, 12, 20, 1], [5, 10, 11, 12, 21, 1]], dtype=torch.long)
+    slots = EntitySlotRegistry(num_slots=m.external_memory.num_slots).lookup_from_sequences(x)
+    fpos = torch.full((2,), 3, dtype=torch.long)
+
+    # 1. Plain no_grad batch priming of BeyondMoEModel and LoopedReasoningCore inside outer BF16 AMP scope
+    total_trainable = sum(1 for p in m.parameters() if p.requires_grad)
+    with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+        with torch.no_grad():
+            _ = m(x, target_slots=slots, fact_target_positions=fpos)
+            _ = m.reasoning_core(torch.randn(2, 3, cfg.d_model))
+        m.zero_grad(set_to_none=True)
+        out_amp = m(x, target_slots=slots, fact_target_positions=fpos)
+        losses_amp = crit(x, out_amp, predictor=m.world_predictor)
+        loss_amp = losses_amp["total_loss"] + out_amp["mem_addressing_loss"]
+    loss_amp.backward()
+    grads_present = sum(
+        1 for p in m.parameters() if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all()
+    )
+    assert grads_present == total_trainable and total_trainable >= 53
+
+    # 2. Empty slice under inference_mode, transactional rollback (cross-mode resize + torch.cat failure),
+    #    and inference_mode hot_swap_slots cache invalidation
+    m.eval()
+    core = m.reasoning_core
+    z_seq = torch.randn(2, 4, cfg.d_model)
+    with torch.inference_mode():
+        first_inc = core.forward_incremental(z_seq[:, :1])
+        cache = first_inc.cache
+        assert cache is not None and cache.total_concepts == 1
+        empty_out = core.forward_incremental(z_seq[:, :0], cache=cache)
+        assert empty_out.latent_out.shape == (2, 0, cfg.d_model)
+        assert cache.total_concepts == 1
+
+    with torch.no_grad():
+        with pytest.raises(RuntimeError):
+            core.forward_incremental(z_seq[:, 1:2], cache=cache)
+    assert cache.total_concepts == 1
+
+    orig_cat = torch.cat
+
+    def _fail_final_cat(tensors: object, dim: int = 0, *args: object, **kwargs: object) -> torch.Tensor:
+        if (
+            isinstance(tensors, list)
+            and len(tensors) == 2
+            and dim == 1
+            and isinstance(tensors[0], torch.Tensor)
+            and tensors[0].shape == (2, 1, cfg.d_model)
+        ):
+            raise RuntimeError("Injected final torch.cat failure")
+        return orig_cat(tensors, dim=dim, *args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError):
+        with torch.inference_mode(), patch("torch.cat", side_effect=_fail_final_cat):
+            core.forward_incremental(z_seq[:, 1:3], cache=cache)
+    assert cache.total_concepts == 1
+
+    with torch.inference_mode():
+        rest_retry = core.forward_incremental(z_seq[:, 1:], cache=cache)
+        fresh_all = core.forward_incremental(z_seq)
+    assert (rest_retry.latent_out - fresh_all.latent_out[:, 1:]).abs().amax().item() == 0.0
+
+    # inference_mode tensor passed to hot_swap_slots invalidates live streaming cache
+    with torch.inference_mode():
+        inf_val = torch.randn(1, cfg.mem_d_value)
+    m.external_memory.hot_swap_slots(torch.tensor([0]), inf_val)
+    with pytest.raises(RuntimeError):
+        with torch.inference_mode():
+            core.forward_incremental(z_seq[:, :1], cache=cache)
+    cache.reset()
+    with torch.no_grad():
+        _ = core.forward_incremental(z_seq[:, :1], cache=cache)
+    assert cache.total_concepts == 1
+
+    # 3. Right-padding fast path (_has_internal_or_left_padding == False) & BF16 batch/streaming parity
+    assert not _has_internal_or_left_padding(torch.tensor([[True, True, True], [True, True, False]]))
+    assert not _has_internal_or_left_padding(torch.zeros(2, 3, dtype=torch.bool))
+    assert _has_internal_or_left_padding(torch.tensor([[False, True, True], [True, True, True]]))
+    assert _has_internal_or_left_padding(torch.tensor([[True, False, True], [True, True, True]]))
+
+    right_mask = torch.tensor(
+        [[True, True, True, False, False], [True, True, True, True, True]]
+    )
+    z5 = torch.randn(2, 5, cfg.d_model)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        b_amp = core(z5, valid_mask=right_mask)
+        c0_amp = core(z5[:1, :3])
+        inc_amp = core.forward_incremental(z5, valid_mask=right_mask)
+    assert (b_amp.latent_out[:1, :3] - c0_amp.latent_out).abs().amax().item() == 0.0
+    assert (b_amp.latent_out - inc_amp.latent_out).abs().amax().item() < 1e-6
+    assert b_amp.memory_query_count == inc_amp.memory_query_count
+
+    # 4. Page-bounded 15B meta K/V capacity across single & double late 30-loop bursts (45.00 GiB exact)
+    expected_45_gib = int(45.00 * (1024 ** 3))
+    expected_4p50_gib = int(4.50 * (1024 ** 3))
+    for schedule, expected_logical, max_reserved_cols in (
+        ([(2, 27), (3, 4068), (30, 1)], 122880, 122880),
+        ([(2, 54), (3, 4040), (30, 2)], 122880, 122880),
+        ([(30, 1), (3, 4068), (2, 27)], 12288, 12315),
+    ):
+        kv_1layer = IncrementalLoopKVCache(
+            max_loops=30,
+            num_core_layers=1,
+            num_heads=48,
+            head_dim=128,
+            d_model=6144,
+            page_size=64,
+        )
+        one = torch.empty(1, 48, 1, 128, device="meta", dtype=torch.bfloat16)
+        pos = 0
+        for depth, count in schedule:
+            for _ in range(count):
+                pos += 1
+                for k_idx in range(depth):
+                    need = pos - kv_1layer.filled_len(k_idx, 0)
+                    blk = one if need == 1 else torch.empty(
+                        1, 48, need, 128, device="meta", dtype=torch.bfloat16
+                    )
+                    kv_1layer.append_kv(k_idx, 0, blk, blk)
+        assert kv_1layer.logical_kv_positions() == expected_logical
+        assert kv_1layer.allocated_kv_positions() <= max_reserved_cols
+        if expected_logical == 122880:
+            assert kv_1layer.allocated_kv_bytes() * 16 == expected_45_gib
+        else:
+            assert kv_1layer.logical_kv_bytes() * 16 == expected_4p50_gib
+            assert kv_1layer.allocated_kv_bytes() * 16 < int(4.51 * (1024 ** 3))

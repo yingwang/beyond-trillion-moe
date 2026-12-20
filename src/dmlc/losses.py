@@ -56,11 +56,15 @@ def _verify_causal_forward_output(
     out: Any,
     fact_target_positions: torch.Tensor,
     allow_early_exit: Optional[bool] = None,
+    target_slots: Optional[torch.Tensor] = None,
+    require_explicit_target_slots: bool = True,
+    expect_unassisted: Optional[bool] = None,
 ) -> None:
     """Verify semantically that a model or wrapper honored causal pre-answer kwargs.
 
-    Catches **kwargs wrappers that pass signature inspection yet silently discard or
-    alter 'fact_target_positions' or 'allow_early_exit' before forwarding.
+    Catches **kwargs wrappers that pass signature inspection yet silently discard,
+    mutate in-place, or override 'fact_target_positions', 'allow_early_exit',
+    'use_adaptive_halting', or 'target_slots'.
     """
     if not isinstance(out, dict):
         raise TypeError(
@@ -74,8 +78,8 @@ def _verify_causal_forward_output(
             "a wrapper may have dropped 'fact_target_positions'."
         )
 
-    applied_pos = out.get("applied_fact_target_positions")
-    if applied_pos is not None:
+    if "applied_fact_target_positions" in out:
+        applied_pos = out.get("applied_fact_target_positions")
         if (
             not isinstance(applied_pos, torch.Tensor)
             or tuple(applied_pos.shape) != tuple(fact_target_positions.shape)
@@ -86,7 +90,8 @@ def _verify_causal_forward_output(
         ):
             raise TypeError(
                 "model.forward 'applied_fact_target_positions' does not match the "
-                "requested 'fact_target_positions'."
+                "requested 'fact_target_positions'; a wrapper may have dropped or "
+                "mutated 'fact_target_positions'."
             )
 
     end_pos = out.get("concept_end_positions")
@@ -126,12 +131,70 @@ def _verify_causal_forward_output(
         if not ee_ok:
             raise TypeError(
                 "model.forward 'applied_allow_early_exit' does not match the "
-                "requested 'allow_early_exit'."
+                "requested 'allow_early_exit' (or a wrapper overrode adaptive halting)."
             )
+
+    if target_slots is not None and target_slots.numel() > 0:
+        slot_key = (
+            "applied_target_slots"
+            if require_explicit_target_slots
+            else "applied_effective_target_slots"
+        )
+        if slot_key in out or (
+            require_explicit_target_slots and "applied_target_slots" in out
+        ):
+            applied_slots = out.get(slot_key)
+            if (
+                not isinstance(applied_slots, torch.Tensor)
+                or tuple(applied_slots.shape) != tuple(target_slots.shape)
+                or not torch.equal(
+                    applied_slots.to(device=target_slots.device, dtype=torch.long),
+                    target_slots.to(dtype=torch.long),
+                )
+            ):
+                raise TypeError(
+                    f"model.forward '{slot_key}' does not match requested target slots; "
+                    "a wrapper may have dropped or modified 'target_slots'."
+                )
+        if expect_unassisted is True:
+            hit_mask = out.get("mem_natural_hit_mask")
+            if (
+                not isinstance(hit_mask, torch.Tensor)
+                or tuple(hit_mask.shape) != tuple(target_slots.shape)
+                or out.get("override_assisted_hit_mask") is not None
+            ):
+                raise TypeError(
+                    "model.forward output is missing unassisted 'mem_natural_hit_mask' "
+                    "matching 'target_slots'; a wrapper may have dropped 'target_slots' "
+                    "or injected 'slot_overrides'."
+                )
+        elif expect_unassisted is False:
+            if _extract_addressing_loss(out) is None:
+                raise TypeError(
+                    "model.forward output is missing 'mem_addressing_loss' for "
+                    "requested target slots; a wrapper may have dropped 'target_slots'."
+                )
 
 
 def _extract_addressing_loss(out: Dict[str, Any]) -> Optional[torch.Tensor]:
     """Extract scalar addressing loss from single-device or DataParallel-gathered dict."""
+    pm = out.get("parallel_metrics")
+    if isinstance(pm, dict):
+        loop_sum = pm.get("loop_addr_sum")
+        loop_cnt = pm.get("loop_addr_cnt")
+        if isinstance(loop_sum, torch.Tensor) and isinstance(loop_cnt, torch.Tensor):
+            s_vec = loop_sum.sum(dim=0)
+            c_vec = loop_cnt.sum(dim=0)
+            active_k = c_vec > 0.0
+            if bool(active_k.any().item()):
+                return (s_vec[active_k] / c_vec[active_k]).mean()
+            has_tgt = pm.get("has_addr_targets")
+            if isinstance(has_tgt, torch.Tensor) and bool(has_tgt.any().item()):
+                anchor = pm.get("mem_zero_anchor")
+                if isinstance(anchor, torch.Tensor):
+                    return s_vec.sum() * 0.0 + anchor.sum() * 0.0
+                return s_vec.sum() * 0.0
+            return None
     numer = out.get("parallel_addr_loss_numer")
     denom = out.get("parallel_addr_loss_denom")
     if isinstance(numer, torch.Tensor) and isinstance(denom, torch.Tensor):
@@ -143,14 +206,17 @@ def _extract_addressing_loss(out: Dict[str, Any]) -> Optional[torch.Tensor]:
 
 
 def _unwrap_model(model: nn.Module) -> nn.Module:
-    """Unwrap DataParallel / DistributedDataParallel / wrapper .module chains."""
+    """Unwrap DataParallel / DistributedDataParallel / DMLC adapter (.module / .model) chains."""
     cur: Any = model
     seen: set[int] = set()
-    while hasattr(cur, "module") and isinstance(getattr(cur, "module"), nn.Module):
-        if id(cur) in seen:
-            break
+    while id(cur) not in seen:
         seen.add(id(cur))
-        cur = cur.module
+        if hasattr(cur, "module") and isinstance(getattr(cur, "module"), nn.Module):
+            cur = cur.module
+        elif hasattr(cur, "model") and isinstance(getattr(cur, "model"), nn.Module):
+            cur = cur.model
+        else:
+            break
     return cur
 
 
@@ -211,15 +277,31 @@ def evaluate_pre_answer_hit_rate(
     """Evaluate unassisted pre-answer natural hit rate with slot_overrides=None.
 
     Guarantees zero post-answer concept leakage, zero multi-loop candidate-override
-    contamination, semantic verification against keyword-dropping wrappers, and
-    isolated autocast execution that never poisons outer AMP weight caches.
+    contamination, semantic verification against keyword-dropping or in-place
+    mutating wrappers, and isolated autocast execution that never poisons outer AMP
+    weight caches.
     """
+    expected_pos = fact_target_positions.detach().clone()
+    expected_slots = (
+        target_slots.detach().clone() if target_slots is not None else None
+    )
+    base_model = _unwrap_model(model)
+    ext_mem = getattr(base_model, "external_memory", None)
+    if (
+        expected_slots is not None
+        and ext_mem is not None
+        and hasattr(ext_mem, "_validate_slot_indices")
+    ):
+        ext_mem._validate_slot_indices(expected_slots, "target_slots")
+
     kwargs: Dict[str, Any] = {
         "slot_overrides": None,
-        "target_slots": target_slots,
+        "target_slots": (
+            expected_slots.clone() if expected_slots is not None else None
+        ),
         **_build_causal_forward_kwargs(
             model,
-            fact_target_positions=fact_target_positions,
+            fact_target_positions=expected_pos.clone(),
             allow_early_exit=allow_early_exit,
         ),
     }
@@ -228,10 +310,13 @@ def evaluate_pre_answer_hit_rate(
         out = model(input_ids, **kwargs)
         _verify_causal_forward_output(
             out,
-            fact_target_positions=fact_target_positions,
+            fact_target_positions=expected_pos,
             allow_early_exit=allow_early_exit,
+            target_slots=expected_slots,
+            require_explicit_target_slots=True,
+            expect_unassisted=True,
         )
-        has_targets = target_slots is not None and target_slots.numel() > 0
+        has_targets = expected_slots is not None and expected_slots.numel() > 0
         raw_mask = out.get("mem_natural_hit_mask")
         hit_mask = (
             raw_mask
@@ -434,6 +519,7 @@ class CounterfactualLossOutput:
     valid_pair_count: int = 0
     hit_eval_sample_count: int = 0
     addressing_branch_count: int = 0
+    grad_addressing_branch_count: int = 0
 
 
 class CounterfactualFactPerturber(nn.Module):
@@ -568,26 +654,32 @@ class CounterfactualFactPerturber(nn.Module):
 
         device = input_ids.device
         batch_arange = torch.arange(bsz, device=device)
-        target_pos = fact_target_positions.clamp(0, seq_t - 2)
-        answer_pos = target_pos + 1
+        expected_target_pos = fact_target_positions.detach().clamp(0, seq_t - 2).clone()
+        answer_pos = expected_target_pos + 1
         orig_fact_tokens = input_ids[batch_arange, answer_pos]  # [B]
 
         base_model = _unwrap_model(model)
+        ext_mem = getattr(base_model, "external_memory", None)
         if entity_slot_indices is None:
             registry = self.entity_slot_registry
             if registry is None:
-                ext_mem = getattr(base_model, "external_memory", None)
                 num_slots = int(getattr(ext_mem, "num_slots", 256))
                 registry = EntitySlotRegistry(num_slots=num_slots, slots_per_entity=1)
             entity_slot_indices = registry.lookup_from_sequences(
                 input_ids, entity_positions=entity_positions
             )
+        expected_slots = entity_slot_indices.detach().clone()
+        if ext_mem is not None and hasattr(ext_mem, "_validate_slot_indices"):
+            ext_mem._validate_slot_indices(expected_slots, "entity_slot_indices")
 
-        pos_kw = _build_causal_forward_kwargs(
-            model,
-            fact_target_positions=target_pos,
-            allow_early_exit=allow_early_exit,
-        )
+        def _fresh_pos_kw() -> Dict[str, Any]:
+            return _build_causal_forward_kwargs(
+                model,
+                fact_target_positions=expected_target_pos.clone(),
+                allow_early_exit=allow_early_exit,
+            )
+
+        _ = _fresh_pos_kw()
 
         donors, changed_mask = self._select_distinct_donors(
             orig_fact_tokens, randomize=randomize_derangement
@@ -595,7 +687,7 @@ class CounterfactualFactPerturber(nn.Module):
         permuted_fact_tokens = orig_fact_tokens[donors]
         valid_pair_count = int(changed_mask.sum().item())
 
-        num_ov = entity_slot_indices.size(1)
+        num_ov = expected_slots.size(1)
         orig_slot_vals = (
             self.fact_value_encoder(orig_fact_tokens)
             .unsqueeze(1)
@@ -607,7 +699,7 @@ class CounterfactualFactPerturber(nn.Module):
             .expand(bsz, num_ov, -1)
         )
         zero_anchor = (orig_slot_vals.abs().sum() + perm_slot_vals.abs().sum()) * 0.0
-        has_targets = entity_slot_indices.numel() > 0
+        has_targets = expected_slots.numel() > 0
 
         if valid_pair_count == 0:
             # All samples in batch share identical attribute; skip counterfactual flip/CE
@@ -616,8 +708,8 @@ class CounterfactualFactPerturber(nn.Module):
                 eval_info = evaluate_pre_answer_hit_rate(
                     model=model,
                     input_ids=input_ids,
-                    fact_target_positions=target_pos,
-                    target_slots=entity_slot_indices,
+                    fact_target_positions=expected_target_pos.clone(),
+                    target_slots=expected_slots.clone(),
                     allow_early_exit=allow_early_exit,
                 )
                 raw_homog = eval_info["pre_answer_natural_hit_rate"]
@@ -640,29 +732,42 @@ class CounterfactualFactPerturber(nn.Module):
                 valid_pair_count=0,
                 hit_eval_sample_count=eval_samples,
                 addressing_branch_count=0,
+                grad_addressing_branch_count=0,
             )
 
         if base_out is not None:
             _verify_causal_forward_output(
                 base_out,
-                fact_target_positions=target_pos,
+                fact_target_positions=expected_target_pos,
                 allow_early_exit=allow_early_exit,
+                target_slots=expected_slots if has_targets else None,
+                require_explicit_target_slots=False,
             )
             if base_logits is None:
                 base_logits = base_out["logits"]
             if base_addressing_loss is None:
                 base_addressing_loss = _extract_addressing_loss(base_out)
+                if has_targets and base_addressing_loss is None:
+                    raise ValueError(
+                        "Provided 'base_out' is missing 'mem_addressing_loss' for the "
+                        "target entity slots; pass a target-supervised 'base_out', "
+                        "supply 'base_addressing_loss' explicitly, or pass 'base_logits' "
+                        "alone for single-branch counterfactual addressing."
+                    )
         elif base_logits is None:
             base_out = model(
                 input_ids,
-                slot_overrides=(entity_slot_indices, orig_slot_vals),
-                target_slots=entity_slot_indices,
-                **pos_kw,
+                slot_overrides=(expected_slots.clone(), orig_slot_vals),
+                target_slots=expected_slots.clone(),
+                **_fresh_pos_kw(),
             )
             _verify_causal_forward_output(
                 base_out,
-                fact_target_positions=target_pos,
+                fact_target_positions=expected_target_pos,
                 allow_early_exit=allow_early_exit,
+                target_slots=expected_slots if has_targets else None,
+                require_explicit_target_slots=True,
+                expect_unassisted=False if has_targets else None,
             )
             base_logits = base_out["logits"]
             if base_addressing_loss is None:
@@ -673,19 +778,26 @@ class CounterfactualFactPerturber(nn.Module):
 
         cf_out = model(
             cf_input_ids,
-            slot_overrides=(entity_slot_indices, perm_slot_vals),
-            target_slots=entity_slot_indices,
-            **pos_kw,
+            slot_overrides=(expected_slots.clone(), perm_slot_vals),
+            target_slots=expected_slots.clone(),
+            **_fresh_pos_kw(),
         )
         _verify_causal_forward_output(
             cf_out,
-            fact_target_positions=target_pos,
+            fact_target_positions=expected_target_pos,
             allow_early_exit=allow_early_exit,
+            target_slots=expected_slots if has_targets else None,
+            require_explicit_target_slots=True,
+            expect_unassisted=False if has_targets else None,
         )
         cf_logits = cf_out["logits"]
 
-        pred_logits_cf = cf_logits[batch_arange, target_pos, :][changed_mask].float()
-        pred_logits_orig = base_logits[batch_arange, target_pos, :][changed_mask].float()
+        pred_logits_cf = cf_logits[batch_arange, expected_target_pos, :][
+            changed_mask
+        ].float()
+        pred_logits_orig = base_logits[batch_arange, expected_target_pos, :][
+            changed_mask
+        ].float()
         cf_targets = permuted_fact_tokens[changed_mask]
         orig_targets = orig_fact_tokens[changed_mask]
 
@@ -719,6 +831,11 @@ class CounterfactualFactPerturber(nn.Module):
         if cf_addr_loss is not None:
             addr_terms.append(cf_addr_loss)
         addr_branch_count = len(addr_terms)
+        grad_addr_branch_count = sum(
+            1
+            for term in addr_terms
+            if isinstance(term, torch.Tensor) and term.requires_grad
+        )
         addr_loss = (
             sum(addr_terms) / addr_branch_count if addr_branch_count > 0 else zero_anchor
         )
@@ -749,14 +866,14 @@ class CounterfactualFactPerturber(nn.Module):
                         pre_mask = build_pre_answer_concept_mask(
                             base_out["concept_end_positions"],
                             base_out["concept_valid_mask"],
-                            target_pos,
+                            expected_target_pos,
                         )
                     unassisted_rec = reasoning_core(
                         base_out["concepts"].detach(),
                         valid_mask=base_out["concept_valid_mask"],
                         slot_overrides=None,
                         allow_early_exit=allow_early_exit,
-                        target_slots=entity_slot_indices,
+                        target_slots=expected_slots.clone(),
                         addressing_concept_mask=pre_mask,
                     )
                     hit_mask = unassisted_rec.mem_natural_hit_mask
@@ -769,8 +886,8 @@ class CounterfactualFactPerturber(nn.Module):
                     eval_info = evaluate_pre_answer_hit_rate(
                         model=model,
                         input_ids=input_ids,
-                        fact_target_positions=target_pos,
-                        target_slots=entity_slot_indices,
+                        fact_target_positions=expected_target_pos.clone(),
+                        target_slots=expected_slots.clone(),
                         allow_early_exit=allow_early_exit,
                     )
                     raw_nat = eval_info["pre_answer_natural_hit_rate"]
@@ -794,6 +911,7 @@ class CounterfactualFactPerturber(nn.Module):
             valid_pair_count=valid_pair_count,
             hit_eval_sample_count=bsz if has_targets else 0,
             addressing_branch_count=addr_branch_count,
+            grad_addressing_branch_count=grad_addr_branch_count,
         )
 
 
