@@ -1,136 +1,134 @@
-# 第 4 章（支柱 D）：训练稳定性、防坍缩机制、硬件 Roofline 定量分析与消融路线图
+# 第 4 章（支柱 D）：训练稳定性、防坍缩机制、硬件 Roofline 定量核算与消融路线图
 
-## 1. 跨三重非光滑机制的信用分配与梯度稳定工程
+## 1. 跨三重非光滑机制的信用分配与严格有效掩码护栏
 
-将外部稀疏记忆检索（支柱 A）、可变深度潜循环（支柱 B）与动态熵分块（支柱 C）耦合进同一计算图时，训练动力学面临三重潜在不稳定性：**Top-$k$ 离散索引不可导**、**深循环雅可比谱半径爆炸/消失**、以及**动态分块边界跳变引起的目标抖动**。支柱 D 给出经过严格匹配的梯度稳定方案：
+将外部稀疏记忆检索（支柱 A）、可变深度潜循环（支柱 B）与动态熵分块（支柱 C）耦合进同一计算图时，训练动力学不仅要处理离散 Top-$k$ 与深循环雅可比稳定性，还必须严防**变长动态分块产生的填充槽位（Padding）污染记忆库与统计正则项**。
 
-### 1.1 稀疏检索的温度退火与负载均衡防死键
+### 1.1 稀疏检索的温度退火、负载均衡与零有效概念保护
 
-在 `ProductKeyExternalMemory` 中，若初始化初期温度 $\tau$ 过低，少数偶然获得较大内积的槽位会垄断全部梯度，形成“赢家通吃”死键现象。我们实施三项保护：
-1. **查询无仿射批归一化（Query BatchNorm）**：强制两个子查询空间每一维均值为 0、方差为 1，使所有子键落在同一超球面邻域内均匀竞争。
-2. **余弦退火检索温度**：前 5% 预热步将 $\tau$ 从 $1.0$ 退火至 $0.25$，并增大候选宽度 $k_0=64 \to 32$。
-3. **子码本边际熵均衡正则**：统计批内子码本 $\mathcal{K}^{(1)}, \mathcal{K}^{(2)}$ 的软命中边际分布 $\bar{p}^{(1)}, \bar{p}^{(2)} \in \Delta^{M-1}$，附加微小负熵惩罚 $-\lambda_{\text{bal}}\big(H(\bar{p}^{(1)}) + H(\bar{p}^{(2)})\big)$，确保千万级槽位利用率超过 90%。
+1. **查询归一化与精确候选保证**：对每个记忆头的两个子查询独立归一化，并强制满足精确 Top-$k$ 完备性条件 $k_0 \ge \min(k, M)$。
+2. **仅统计真实活跃概念的子码本边际熵均衡**：仅在有效且未停机的活跃查询集合 $\mathcal{A}$ 上统计子码本 $\mathcal{K}^{(1)}, \mathcal{K}^{(2)}$ 的软命中边际分布 $\bar{p}^{(1)}, \bar{p}^{(2)} \in \Delta^{M-1}$，附加负熵正则 $-\lambda_{\text{bal}}(H(\bar{p}^{(1)}) + H(\bar{p}^{(2)}))$。
+3. **零有效概念严格早退（`[原型实测]`）**：当输入序列长度小于最小块长（如 $T < L_{\min}$）导致整批有效概念数 $|\mathcal{V}_{\text{valid}}| = 0$ 时，`ProductKeyExternalMemory` 与 `LoopedReasoningCore` 直接短路返回可微零损失，**绝不读取或向 `value_bank` 及子码本回传任何由填充零向量引发的伪梯度**。
 
-### 1.2 可变深度循环核的谱约束与混合截断反向传播
+### 1.2 可变深度循环核的谱稳定与默认配置闭环对齐
 
-当最大循环步 $K_{\max} = 30$ 时，完整展开（Full BPTT）等效于穿过 240 层共享权重网络，不仅激活显存随 $K_{\max}$ 线性增长，还会放大共享矩阵最大奇异值 $\sigma_{\max}(W)$ 的幂次效应 $\sigma_{\max}^{K_{\max}}$。我们结合以下三项技术稳定深循环梯度：
-1. **AdaLN-Zero 零初始化门控**：在训练起点所有循环残差门 $\alpha_{k,l}$ 初始化为小常数（如 $0.1$），使任意深度循环在初始阶段的雅可比矩阵接近单位阵 $I + O(0.1)$，彻底消除早期梯度爆炸。
-2. **输入残差锚定直通梯度（Input-Injection Gradient Highway）**：由于每步显式融合 $g_k \odot W_{\text{inj}} z^{(0)}$，损失函数对概念输入 $z^{(0)}$ 的梯度恒包含 $\sum_{k=1}^N p^{(k)} g_k W_{\text{inj}}^\top \frac{\partial \mathcal{L}}{\partial \tilde{z}^{(k)}}$ 这一长度为 $O(1)$ 的直通路径，完全不依赖长链连乘。
-3. **幻影梯度混合展开（Unrolled $K_{\text{grad}}$ + Phantom Gradient）**：在显存受限的大批量预训练中，前 $N_c - K_{\text{grad}}$ 步可在无梯度模式（或激活检查点 Activation Checkpointing）下推进至近稳态，仅对末尾 $K_{\text{grad}} = 8$ 步保留精确计算图，并对最后一步叠加以阻尼诺伊曼级数一阶近似 $\hat{J}_{\text{phantom}} = (1 - \mu_{\text{damp}} I)^{-1} \approx (1 + 0.5 \mathcal{F}')$，以常数级激活显存开销获得无偏深循环更新方向。
+1. **AdaLN-Zero 近似零残差门初始化**：循环核所有残差门 $\alpha_{k,l}$ 初始化在小幅值区间，配合每步对活跃位置的输入残差锚定 $g_k \odot W_{\text{inj}} z^{(0)}$，提供 $O(1)$ 长度直通梯度路径。
+2. **配置与复合损失开箱即用对齐（`[原型实测]`）**：`DMLCCompositeLoss` 默认超参数（`max_loops=6, prior_mean_steps=2.8, target_compression=5.0`）与 `BeyondMoEConfig` 默认值严格一致，同时支持 `DMLCCompositeLoss(cfg=cfg)` 或 `DMLCCompositeLoss.from_config(cfg)` 自动同步配置，并对 $T \le 1$ 退化短序列做空目标零损失保护，杜绝维度失配异常与 `0/0 = NaN`。
 
-### 1.3 动态分块冷启动两阶段解冻策略
+### 1.3 动态分块冷启动预热与 STE 硬边界梯度通路
 
-训练极早期局部预测头 $\hat{p}_{\text{loc}}$ 尚未收敛，条件熵信号近似白噪声。若第 0 步即开启纯熵动态切分，边界剧烈抖动会干扰中央主干表征形成。标准预热流程为：
-- **前 2,000 步（Warmup）**：令均匀步长切分（每 $\rho_{\text{target}}$ 个 Token 闭合一次）与熵打分门按系数 $\xi(t) = \min(1, t/2000)$ 线性插值，期间迅速收敛局部惊奇度估计器 $\mathcal{L}_{\text{surp}}$；
-- **2,000 步后**：完全切换至纯在线因果熵/惊奇度尖峰切分，开启直通软边界梯度回传。
+在训练极早期局部预测头 $\hat{p}_{\text{loc}}$ 尚未收敛时，可先对均匀切分与在线熵打分做短步数线性预热，随后完全切换至在线因果熵切分；由于压缩率损失直接耦合在 STE 硬边界发射率 $\hat{b}_t = b_t + \pi_t - \operatorname{sg}(\pi_t)$ 上，一旦实际闭合块密度偏离 $1/\rho_{\text{target}}$，边界投影偏置立即收到校正梯度。
 
 ---
 
 ## 2. 连续潜空间防表征坍缩三重护栏（Anti-Collapse Triad）
 
-在支柱 C 的 JEPA 潜世界状态预测与流匹配中，由于预测目标 $\bar{Z}_{c+1}$ 同样由模型自身的编码器从文本生成，若不加严格约束，网络存在一条致命的平凡最优捷径：**令所有概念向量 $Z_c \equiv \mathbf{c}_0$ 坍缩至同一个常向量（Constant Collapse），或坍缩至极低维子空间（Dimensional Collapse）**，此时流匹配误差瞬间归零，主干彻底丧失语义区分度。
-
-DMLC 联合部署三重互补护栏，从充要条件上根除任何形式的潜表征坍缩：
+为防止 JEPA / 流匹配预测器通过将所有概念向量映射至常向量（Constant Collapse）或低秩子空间（Dimensional Collapse）来走捷径归零预测误差，DMLC 联合部署三重护栏：
 
 ### 2.1 护栏一：Stop-Gradient 动量目标概念编码器（EMA Target Encoder）
 
-维护一组不直接接受梯度下降更新的目标局部编码与概念池化参数 $\theta_{\text{EMA}}$，按余弦调度动量系数 $\mu_{\text{ema}} \in [0.996, 0.9999]$ 跟踪在线编码器参数 $\theta_{\text{enc}}$：
+维护不直接接受梯度更新的目标局部编码与概念池化参数 $\theta_{\text{EMA}}$，按动量系数 $\mu_{\text{ema}} \in [0.996, 0.9999]$ 跟踪在线编码器：
 
 $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - \mu_{\text{ema}}) \, \theta_{\text{enc}}$$
 
-所有世界状态预测与流匹配回归终点均严格取自停止梯度的目标分支 $\operatorname{sg}(\bar{Z}_{c+1})$，阻断在线预测误差直接向目标端收缩的双向坍缩环路。
+所有世界状态流匹配目标严格取自停止梯度分支 $\operatorname{sg}(\bar{Z}_{c+1})$。
 
-### 2.2 护栏二：VICReg 方差-协方差显式几何撑开正则
+### 2.2 护栏二：严格有效掩码过滤的 VICReg 方差-协方差正则（`[原型实测]`）
 
-将当前批次内所有有效（非填充）概念向量展平为样本矩阵 $\mathbf{Z} \in \mathbb{R}^{N_{\text{valid}} \times d}$（其中 $N_{\text{valid}} = \sum_{b=1}^B C_b$）。记中心化矩阵为 $\tilde{\mathbf{Z}} = \mathbf{Z} - \frac{1}{N_{\text{valid}}}\mathbf{1}\mathbf{1}^\top \mathbf{Z}$：
+仅提取当前批次内 `concept_valid_mask == True` 的真实已闭合概念向量组成样本矩阵 $\mathbf{Z} \in \mathbb{R}^{N_{\text{valid}} \times d}$（**当 $N_{\text{valid}} < 2$ 无法定义无偏样本方差与协方差时，精确返回与输入相连的可微零值，绝不回退至未过滤的零填充张量**）。当 $N_{\text{valid}} \ge 2$ 时，记中心化矩阵为 $\tilde{\mathbf{Z}} = \mathbf{Z} - \frac{1}{N_{\text{valid}}}\mathbf{1}\mathbf{1}^\top \mathbf{Z}$：
 
-1. **逐维标准差铰链损失（Variance Hinge Loss）**：强制潜空间全部 $d$ 个坐标轴上的标准差均不低于目标阈值 $\gamma_{\text{std}} = 1.0$，直接从数学上封杀常数坍缩：
+1. **逐维标准差铰链损失**：
    $$\mathcal{L}_{\text{var}}(\mathbf{Z}) = \frac{1}{d} \sum_{j=1}^d \max\!\left(0, \; \gamma_{\text{std}} - \sqrt{\operatorname{Var}(\mathbf{Z}_{:, j}) + \epsilon_{\text{var}}}\right)$$
-2. **非对角协方差去相关损失（Covariance Decorrelation Loss）**：计算样本协方差矩阵 $\Sigma(\mathbf{Z}) = \frac{1}{N_{\text{valid}} - 1} \tilde{\mathbf{Z}}^\top \tilde{\mathbf{Z}} \in \mathbb{R}^{d \times d}$，惩罚一切非对角线交叉相关项，迫使不同维度编码相互正交的独立语义因子，封杀低秩维度坍缩：
+2. **非对角协方差去相关损失**：令 $\Sigma(\mathbf{Z}) = \frac{1}{N_{\text{valid}} - 1} \tilde{\mathbf{Z}}^\top \tilde{\mathbf{Z}}$，
    $$\mathcal{L}_{\text{cov}}(\mathbf{Z}) = \frac{1}{d} \sum_{i \ne j} \big[\Sigma(\mathbf{Z})\big]_{i,j}^2$$
 
-合并对输入概念序列 $\mathbf{Z}$ 与循环核心输出序列 $\mathbf{Z}^{\text{out}}$ 施加正则：
+### 2.3 护栏三：长程自回归交叉熵互信息下界拉力
 
-$$\mathcal{L}_{\text{VICReg}} = \eta_{\text{var}}\Big(\mathcal{L}_{\text{var}}(\mathbf{Z}) + \mathcal{L}_{\text{var}}(\mathbf{Z}^{\text{out}})\Big) + \eta_{\text{cov}}\Big(\mathcal{L}_{\text{cov}}(\mathbf{Z}) + \mathcal{L}_{\text{cov}}(\mathbf{Z}^{\text{out}})\Big)$$
-
-### 2.3 护栏三：可选变分信息瓶颈（Variational Information Bottleneck, VIB）与输出交叉熵锚定
-
-在需要进一步控制概念向量抗噪鲁棒性的任务中，概念池化层输出高斯后验均值与对数方差 $(\mu_{Z_c}, \log\sigma^2_{Z_c})$，经重参数化 $Z_c = \mu_{Z_c} + \sigma_{Z_c} \odot \xi$ 施加轻量球面对称先验约束 $\beta_{\text{vib}} D_{\text{KL}}(\mathcal{N}(\mu_{Z_c}, \operatorname{diag}(\sigma^2_{Z_c})) \parallel \mathcal{N}(0, I))$；与此同时，下游符号解码器在超过局部滑窗跨度 $W_{\text{sym}}$ 的长程依赖上完全仰仗 $\tilde{Z}^{\text{up}}_t$ 降低交叉熵 $\mathcal{L}_{\text{AR}}$，为潜空间持续注入高互信息下界拉力。
+超过局部滑窗跨度 $W_{\text{sym}}$ 的一切长程语义依赖只能通过上采样概念预测态 $\tilde{Z}^{\text{up}}_t$ 传递以降低 $\mathcal{L}_{\text{AR}}$，持续为概念潜流形提供高互信息下界约束。
 
 ---
 
-## 3. 硬件 Roofline、显存容量、内存带宽与能耗定量核算
+## 3. 硬件 Roofline、参数账本、片上缓存边界与能耗定量核算
 
-在现代 GPU（如 NVIDIA H100 SXM 80GB：FP8 峰值算力 $1979\text{ TFLOPS}$，HBM3 带宽 $3.35\text{ TB/s}$，临界算术强度 Ridge Point $\approx 590\text{ FLOPs/Byte}$；或消费级 RTX 4090 24GB：FP16 峰值 $330\text{ TFLOPS}$，带宽 $1.01\text{ TB/s}$）上，自回归推理 Decode 阶段的核心瓶颈并非峰值算力，而是**每生成一个 Token 需要从显存搬运多少字节的权重与 KV-Cache**。
+### 3.1 两档生产参考规格与精确算力/访存前提条件
 
-下面对三种代表性架构在 **32K 上下文长度、FP8 权重 / BF16 激活、单请求 / 小批量（Batch=1 及 Batch=16）Decode 场景** 下进行严格物理核算：
+所有定量对比必须建立在可精确复算的模型结构与透明的运行前提之上。根据第 0 章在 `torch.device("meta")` 上精确复核的参数账本（`[原型实测]`）：
 
-1. **基线一：671B 稀疏 MoE**（对标 DeepSeek-V3 架构：61 层，总参 671B，每 Token 激活 37B，MLA 压缩 KV-Cache）；
-2. **基线二：2.0T 前沿稀疏 MoE**（96 层，总参 2,000B，每 Token 激活 110B，GQA-8 KV-Cache）；
-3. **本架构：DMLC-15B + 64M 外部槽位**（局部编解码器共 1.5B 逐 Token 运行；中央循环稠密核 13.5B 物理 8 层，工作在平均压缩比 $\rho = 8\times$ 的概念流形上，日常文本平均循环 $\bar{\kappa} = 3$ 步，复杂数学竞赛题峰值循环 $\bar{\kappa} = 16$ 步；外部记忆库 $N_{\text{mem}} = 6.71 \times 10^7$ 槽位，$d_v = 1024$，INT8 驻留主机 DDR5 DRAM）。
+- **旗舰规格 `DMLC-15B`（$L_{\text{core}}=16, d=6144, H=48, \gamma_{\text{ffn}}=3.875, K_{\max}=30; \; d_{\text{loc}}=2048, L_{\text{loc}}=8/8$）**：
+  - 常驻 HBM 稠密算子总计 **`15,011,934,212` (15.01B)**：其中逐 Token 运行的局部前端与符号残差解码栈为 **`1.29B`**（`1,287,335,938`）；概念级循环核 `reasoning_core`（不含 PKM）为 **`13.18B`**（`13,175,107,585`，内含按活跃概念执行矩阵乘的 16 层共享堆栈 `layers` **`9.44B`**，以及每循环步仅对一维步向量 $e_k$ 执行一次的 `step_mlp` **`3.70B`**）；潜世界预测器 `world_predictor` 为 **`0.53B`**；PKM 路由与子码本为 **`0.02B`**。
+  - 主机卸载外部记忆值表（$M=8192 \implies N_{\text{mem}}=67,108,864, \; d_v=1024$）：**`68,719,476,736` (68.72B)**。
+- **紧凑规格 `DMLC-3.4B`（$L_{\text{core}}=8, d=4096, H=32, \gamma_{\text{ffn}}=2.5, K_{\max}=30; \; d_{\text{loc}}=1536, L_{\text{loc}}=4/4$）**：
+  - `LoopedReasoningCore`（不含 PKM）精确为 **`2,399,477,761` (2.40B)**（其中 8 层共享堆栈 `layers` 为 **`1.54B`**，`step_mlp` 为 **`0.84B`**）；全模型常驻 HBM 稠密算子总计 **`3,396,392,964` (3.40B)**，同样搭配 **`68.72B`** 外部记忆值表。
 
-### 3.1 逐项核算推导
+#### 单 Token 计算量（FLOPs/Token）理论推算与三项必要前提（`[理论推算]`）
 
-- **DMLC-15B 平均每输出 Token 等效计算量（FLOPs/Token）**：
-  - 局部编码器 + 符号残差解码器（1.5B，每个 Token 执行 1 次）：$2 \times 1.5\text{B} = 3.0\text{ GFLOPs/token}$；
-  - 中央循环核（13.5B，每 $\rho = 8$ 个 Token 触发 1 个概念步，平均循环 $\bar{\kappa} = 3$ 步）：$\frac{\bar{\kappa}}{\rho} \times 2 \times 13.5\text{B} = \frac{3}{8} \times 27\text{B} = \mathbf{10.13\text{ GFLOPs/token}}$；
-  - PKM 检索与聚合开销：$< 0.01\text{ GFLOPs/token}$；
-  - **合计日常推理仅需 $13.13\text{ GFLOPs/token}$**（仅为 671B MoE $74\text{ GFLOPs/token}$ 的 **17.7%**，2.0T MoE $220\text{ GFLOPs/token}$ 的 **6.0%**）！即便在深度数学推理模式下循环拉满至 $\bar{\kappa} = 16$ 步，等效算力为 $3.0 + \frac{16}{8}\times 27 = 57.0\text{ GFLOPs/token}$，依然低于 671B MoE 单步开销，且**省去了数千个明文废话 CoT Token 的生成步数**！
-- **每输出 Token 显存权重搬运量（Batch=1 Decode Memory Traffic）**：
-  - 671B MoE（FP8）：每 Token 必须从 HBM 读取 37B 激活参数 $\approx \mathbf{37.0\text{ GB/token}}$，外加跨节点 All-to-All 网络同步；
-  - 2.0T MoE（FP8）：每 Token 读取 110B 激活参数 $\approx \mathbf{110.0\text{ GB/token}}$；
-  - DMLC-15B（FP8）：每 Token 读取 1.5B 局部权重（1.5 GB）；每 8 个 Token 读取一次 13.5B 循环核权重，且**在 $\bar{\kappa}=3\text{--}16$ 次循环期间，同一层或切片权重与概念状态高比例复用并利用跨概念步批处理**（即便保守按每次循环重读 HBM 计算，分摊到每 Token 仅为 $1.5 + \frac{3}{8}\times 13.5 = \mathbf{6.56\text{ GB/token}}$；若利用循环间权重重用将 13.5B 仅在概念步起始加载一次并在芯片缓存/流水批内复用，则降至 **$3.19\text{ GB/token}$**），同时 PCIe 仅异步传输 $\frac{3 \times 64\text{ KB}}{8} = \mathbf{24\text{ KB/token}}$ 的外部记忆槽位！
+日常推理平均每 Token 算力指标依赖于以下**三项同时成立的运行前提**（不可从全序列未压缩随机初始化演示直接外推）：
+1. **前提一**：已闭合概念块平均跨度稳定在 $\rho = 8.0$ Tokens/概念；
+2. **前提二**：活跃概念平均循环步数稳定在 $\bar{\kappa} = 3.0$ 轮；
+3. **前提三**：推理引擎执行**逐概念增量缓存解码**（`forward_incremental` + `SymbolicResidualDecoder.forward_step`），已停机历史概念不再重算。
 
-### 3.2 综合硬件指标对比大表
+在此三项前提下，按 $2 \times N_{\text{active\_params}}$ 核算单输出 Token 乘加运算量：
+- **按 `DMLC-15B` 精确活跃算子账本核算**：
+  - Token 级局部编解码栈（`1.29B` 参数，每 Token 执行 1 次）：$\approx 2 \times 1.29\text{B} = \mathbf{2.57\text{ GFLOPs/token}}$；
+  - 概念级循环层组（`layers = 9.44B` 每轮执行，每 $\rho=8$ 个 Token 触发 $\bar{\kappa}=3$ 轮，外加单次确定性预测头 `~0.19B`；注：`step_mlp` 仅对长度 1 的步嵌入向量运算，平摊后 $< 0.001\text{ GFLOPs/token}$）：$\frac{3 \times 2 \times 9.44\text{B} + 2 \times 0.19\text{B}}{8} = \mathbf{7.13\text{ GFLOPs/token}}$；
+  - PKM 子码本检索与稀疏聚合：$< 0.01\text{ GFLOPs/token}$；
+  - **精确活跃矩阵乘合计为 $\mathbf{9.71\text{ GFLOPs/token}}$**（若按简化上界模型将局部栈计为 $1.5\text{B}$、整个 $13.5\text{B}$ 概念核心均按每轮逐概念矩阵乘计，则上界为 $2\times 1.5 + \frac{3}{8}\times 2 \times 13.5 = \mathbf{13.13\text{ GFLOPs/token}}$；对于 `DMLC-3.4B` 紧凑规格，同前提下仅需 $2\times 0.75 + \frac{3}{8}\times 2 \times 1.54 \approx \mathbf{2.66\text{ GFLOPs/token}}$）。
 
-| 物理与系统指标 | 671B 稀疏 MoE (37B 激活) | 2.0T 稀疏 MoE (110B 激活) | **DMLC-15B + 64M 外部记忆** | 相对 2.0T MoE 改进幅度 |
-| :--- | :---: | :---: | :---: | :---: |
-| **总模型参数 / 等效知识参量** | 671 B | 2,000 B | **15B 稠密核 + 68.7B 外部记忆维** | 同级长尾百科覆盖，纯算子缩小 133× |
-| **常驻 GPU HBM 权重容量 (FP8)** | 671 GB | 2,000 GB | **16.0 GB** (含 1GB 热槽缓存) | **HBM 占用降低 99.2% (125×)** |
-| **主机 DDR5 DRAM 记忆占用** | ~0 GB | ~0 GB | **68.8 GB (INT8, 6.71×10⁷ 槽位)** | 利用廉价 DDR5 替代昂贵 HBM3e |
-| **最低部署硬件门槛** | 8×H800 (80GB) 专网节点 | 32×H100 (80GB) IB 集群 | **单张 RTX 4090 (24GB) + 128GB 内存** | **从超算集群下沉至单卡工作站** |
-| **跨卡 EP All-to-All 通信次数/Token** | 116 次 (58 MoE 层×2) | 192 次 (96 MoE 层×2) | **0 次（单卡零通信）** | **彻底消除跨节点通信尾延迟** |
-| **平均单 Token 计算量 (日常 / 深度推理)** | 74 GFLOPs (且需长明文 CoT) | 220 GFLOPs (且需长明文 CoT) | **13.1 GFLOPs / 57.0 GFLOPs** | **单步算力节省 74%–94%** |
-| **Batch=1 每 Token HBM 访存量** | ~38.5 GB | ~114.0 GB | **~3.2–6.6 GB** | **显存带宽需求降低 17×–35×** |
-| **Batch=64 算术强度 (FLOPs/Byte)** | ~36 (严重受限于专家分散访存) | ~28 (专家稀疏度更高更受限) | **~128 (稠密共享权重满载 TensorCore)** | **Roofline 算术强度提升 4.5×** |
-| **32K 上下文 KV-Cache 占用 (BF16)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **0.33 GB 概念 KV + 1.5 MB 局部环存** | **长上下文 KV 显存节省 85%–98%** |
-| **128K 上下文 KV-Cache 占用 (BF16)** | ~8.8 GB (MLA) / ~40 GB (GQA) | ~65.5 GB (GQA-8) | **1.31 GB 概念 KV + 1.5 MB 局部环存** | 单张 24GB 显卡即可跑满 128K 上下文 |
-| **每生成 1,000 有效语义 Token 能耗估算**¹ | ~2,800 – 6,500 J (含长明文 CoT) | ~9,500 – 22,000 J | **~240 – 580 J** | **端到端推理能耗降低 12×–38×** |
+#### 权重共享的物理边界：HBM 容量节省 vs 片上 L2/SRAM 缓存复用辨析
 
-> ¹ *能耗核算基准：基于 HBM3 数据搬运功耗 ~12 pJ/bit、FP8 TensorCore 乘加功耗 ~0.4 pJ/FLOP、NVLink/IB 跨卡交换与集群多卡静态底噪折算，并计入完成同等难度数学/代码任务时连续潜空间循环比明文 CoT 减少 60%–75% 输出 Token 数的端到端收益。*
+必须严格区分**“HBM 显存驻留容量节省”**与**“每轮循环是否能直接命中片上 SRAM/L2 缓存”**：
+- **HBM 容量收益（确定成立）**：16 层共享循环核迭代 30 步等效于 480 层顺序深度，但物理上只需在 HBM 中存放一份 `15.01 GB`（FP8）稠密权重，无需像非共享超深模型那样占用数百 GB 显存。
+- **片上缓存与 `Batch=1` HBM 带宽边界（客观物理约束）**：现代单颗 GPU 的片上 L2 Cache 容量通常仅为 **50 MB–128 MB**（如 RTX 4090 为 72 MB，H100 为 50 MB，B200 约 126 MB）。无论是 `DMLC-15B` 的 `9.44 GB`（FP8）共享层堆栈，还是 `DMLC-3.4B` 的 `1.54 GB`（FP8）共享层堆栈，**整体体积均远超单卡 L2 Cache 容量**！因此在严格单请求 `Batch=1` 解码时，**不能假设整个循环核权重在循环轮次间常驻片上缓存免读 HBM**：每执行一轮概念循环，GPU 仍需从 HBM 流式读取一次 `layers` 权重。
+  - 在 `Batch=1, ρ=8, κ̄=3`（FP8）下，**不假设跨轮 L2 权重驻留**的真实 HBM 权重读取量为：$1.29\text{ GB} + \frac{3}{8} \times 9.44\text{ GB} = \mathbf{4.83\text{ GB/token}}$（简化 1.5B/13.5B 上界口径下为 $\mathbf{6.56\text{ GB/token}}$；紧凑版 `DMLC-3.4B` 则低至 $0.75 + \frac{3}{8}\times 1.54 = \mathbf{1.33\text{ GB/token}}$），相比 671B MoE 每 Token 搬运 `37.0 GB` 激活专家权重与 2.0T MoE 搬运 `110.0 GB` 权重，**在不依赖任何片上权重缓存神话的前提下已降低 $5.6\times\text{--}22.8\times$ HBM 带宽开销**；
+  - 唯有当服务端采用**跨请求概念批处理（Concept Continuous Batching，如同时聚合 $B_{\text{act}} \ge 16\text{--}64$ 个处于同一循环层组的活跃概念同步做 GEMM）**时，单次从 HBM 加载的共享层权重才会在 TensorCore 寄存器/共享内存瓦片（Tile）内被数十个并发请求复用，使单请求分摊 HBM 流量进一步逼近 $1.5\text{--}2.0\text{ GB/token}$。
+
+### 3.2 综合硬件与系统指标对比表（逐项标注证据等级）
+
+对比基准：32K 上下文长度，FP8 推理权重 / BF16 激活；`DMLC-15B` 按 $\rho=8, \bar{\kappa}=3$（日常）/ $\bar{\kappa}=16$（深度推理）核算，同时括注 `DMLC-3.4B` 紧凑版数值。
+
+| 物理与系统指标 | 671B 稀疏 MoE (37B 激活) | 2.0T 稀疏 MoE (110B 激活) | **DMLC-15B (括注 DMLC-3.4B) + 67.1M 槽位** | 证据等级 | 核算依据与边界说明 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **稠密算子参数 + 外部记忆维** | 671 B + 0 | 2,000 B + 0 | **15.01B (3.40B) 稠密 + 68.72B 外部记忆维** | `[原型实测]` | `torch.device("meta")` 精确复算（第 0 章 3.2 节） |
+| **推理期常驻 GPU HBM 权重 (FP8)** | ~671 GB | ~2,000 GB | **15.01 GB (3.40 GB)**（可选 +1 GB 热槽缓存） | `[理论推算]` | 外部值表钉死主机 CPU 内存，不占 GPU HBM |
+| **主机 DDR5 DRAM 记忆占用 (推理 INT8)** | ~0 GB | ~0 GB | **68.85 GB**（$6.71\times 10^7 \times 1024$ INT8 + FP16 缩放） | `[理论推算]` | 128 GB 主机内存即可完整容纳推理表 |
+| **主机 DDR5 DRAM 记忆占用 (训练 BF16)** | ~0 GB | ~0 GB | **137.44 GB 权重 + 行稀疏梯度 (~数十 MB/步)** | `[原型实测]` 机制 / `[理论推算]` 容量 | `mem_sparse=True` 消除 137 GB 稠密梯度；训练机需 256–512 GB 内存 |
+| **推理最低硬件部署门槛** | 8×H800 (80GB) 节点 | 32×H100 (80GB) 集群 | **单张 24GB–48GB GPU + 128GB DDR5 主机** | `[设计目标]` | 24GB 卡可跑 `DMLC-15B` (FP8, 32K) 或 `DMLC-3.4B` (BF16, 128K) |
+| **跨卡 EP All-to-All 通信次数/Token** | 116 次 | 192 次 | **0 次（单卡部署无跨卡专家路由）** | `[理论推算]` | 消除跨节点专家并行尾延迟 |
+| **单 Token 计算量 (日常 $\bar{\kappa}=3$ / 深度 $\bar{\kappa}=16$)** | ~74 GFLOPs | ~220 GFLOPs | **9.71–13.13 GFLOPs / 40.7–57.0 GFLOPs** (紧凑版 **2.66 / 7.67**) | `[理论推算]` | 严格依赖 $\rho=8$、增量执行与活跃停机早退 |
+| **Batch=1 每 Token HBM 权重读取量** | ~37.0 GB | ~110.0 GB | **4.83–6.56 GB** (紧凑版 **1.33 GB**；**不假设跨轮 L2 驻留**) | `[理论推算]` | 每轮活跃循环均按实从 HBM 流式读取 `layers` 计费 |
+| **32K 上下文 KV-Cache 占用 (BF16)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **0.75 GB (16L, d=6144)** 或 **0.33 GB (8L, d=4096)** + **< 3 MB 局部环存** | `[理论推算]` | 概念数 $C \approx 4096$；局部解码器仅保留 $W_{\text{sym}}=256$ 环形缓冲 |
+| **每千有效语义 Token 相对能耗比** | ~2,800–6,500 J | ~9,500–22,000 J | **~320–680 J** | `[理论推算]` / `[设计目标]` | 按 HBM3 ~12 pJ/bit 与 FP8 ~0.4 pJ/FLOP 折算，尚待实机功耗仪实测 |
 
 ---
 
 ## 4. 四阶段可证伪消融实验路线图（Staged Falsifiable Ablation Roadmap）
 
-为杜绝“架构图完美、大规模训练踩坑”的工程风险，DMLC 制定了从单机快速证伪到 15B 全尺寸落地的四阶段递进路线图，每一阶段均设立严格的**定量通过判据（Go/No-Go Gate）**：
+为确保每一项架构主张均接受严格证伪检验，DMLC 制定从单机验证到 15B 全尺寸落地的四阶段实验路线，所有定量判据均标记为 **`[设计目标 / Go-No-Go 判据]`**：
 
 ```mermaid
 flowchart LR
-    S1["阶段 1：350M-1B 机制解耦验证\n(4-8×GPU, 20B Tokens)\n反事实合成知识库 + 代码数学集"] --> S2["阶段 2：3B 循环核 + 4M 外部槽位\n(16×GPU, 150B Tokens)\n动态熵分块 + DRAM 异步预取测速"]
-    S2 --> S3["阶段 3：7B 循环核 + 16M 外部槽位\n(64×GPU, 500B Tokens)\nCoT-to-Latent 课程蒸馏 + 算力惩罚 RL"]
-    S3 --> S4["阶段 4：15B 循环核 + 67M 外部槽位\n(256×GPU, 2T+ Tokens)\n全基准对决 671B+ 稀疏 MoE"]
+    S1["阶段 1：350M-1B 机制解耦验证\n(4-8×GPU, 20B Tokens)\n四指标事实编辑协议 + 停机冻结验证"] --> S2["阶段 2：DMLC-3.4B + 16M/67M 槽位\n(16×GPU, 150B Tokens)\n真实检索流缓存命中率 + PCIe 预取实测"]
+    S2 --> S3["阶段 3：7B 循环核 + 16.7M 槽位\n(64×GPU, 500B Tokens)\nCoT-to-Latent 课程蒸馏 + 算力惩罚 RL"]
+    S3 --> S4["阶段 4：DMLC-15B + 67.1M 槽位\n(256×GPU, 2T+ Tokens)\n全基准与实机延迟/功耗对决 671B MoE"]
 ```
 
-### 阶段 1：机制独立可证伪原型（350M–1B 核心 + 26 万槽位，20B Tokens）
-- **核心消融组**：
-  - *A1（记忆解耦检验）*：在含 50 万条实体属性对的合成百科 + FineWeb 子集上，对比“标准训练 + PKM”与“反事实置换 $\mathcal{L}_{\text{CF}}$ + PKM”。训练结束后冻结全部稠密权重，随机覆写 10,000 条外部记忆槽位值。
-  - *B1（深度解耦检验）*：参数量严格对齐为 400M，对比“24 层非共享标准 Transformer”与“6 层共享权重 × 自适应循环 1–12 步”。
-  - *C1（因果分块与符号跳连检验）*：在 Python 代码与 GSM8K 数据上对比“无符号残差跳连的概念解码器”与“带 $W_{\text{sym}}=128$ 滑窗符号残差的解码器”。
-- **硬性通过判据（Go/No-Go）**：
-  1. 零梯度槽位热替换准确率必须 **$\ge 96\%$**（标准非反事实训练通常 $< 35\%$）；
-  2. 共享循环核在多跳逻辑合成集（Parity / Pointer Chasing / Multi-digit Multiplication）上准确率超越等参数深层基线 **$\ge +12\%$**，且简单语法跨度平均循环步数 $\bar{\kappa} \le 1.8$；
-  3. 带符号残差跳连在压缩比 $\rho \ge 6.0\times$ 下，代码精确标识符匹配率（Exact Identifier Match）与逐 Token 基线差距 **$\le 0.3\%$**，且 VICReg 监控下潜特征有效秩（Effective Rank）保持在 **$0.75 d$ 以上**。
+### 阶段 1：机制独立可证伪消融（350M–1B 核心 + 26 万槽位，20B Tokens）
+- **消融与评测协议**：
+  - *A1（四指标记忆编辑检验）*：在 50 万条实体属性对合成百科 + FineWeb 子集上，对比“标准训练 + PKM”、“纯盲目 KL 边际 + PKM”与“独立 `EntitySlotRegistry` + 子键寻址 $\mathcal{L}_{\text{addr}}$ + Top-1 翻转边际 $\mathcal{L}_{\text{flip}}$”。训练后冻结全部稠密参数，对 10,000 条事实执行 `hot_swap_slots`，分别汇报第 1 章 4.4 节定义的四项指标。
+  - *B1（深度解耦检验）*：等参数对比 24 层固定深度 Transformer 与 6 层共享权重 × 自适应循环 1–12 步。
+  - *C1（STE 硬边界分块与符号跳连检验）*：对比纯软比率损失 vs STE 硬边界比率损失，以及有无 $W_{\text{sym}}$ 滑窗符号残差通路的代码精确标识符匹配率。
+- **通过判据（`[设计目标]`）**：
+  1. 冻结主干热替换后：**自然槽位命中率 $\ge 95\%$**、**目标改答翻转率 $\ge 92\%$**、**无关实体误伤率 $\le 0.5\%$**（同時通过线性探针量化稠密权重残留记忆率）；
+  2. 多跳逻辑合成集准确率超越等参固定层基线 $\ge +10\%$，且低熵跨度首步（$N_c=1$）早退比例 $\ge 45\%$；
+  3. 已闭合块均长与目标压缩比相对偏差 $\le 5\%$，代码精确标识符匹配率差距 $\le 0.3\%$。
 
-### 阶段 2：系统吞吐与存储分级验证（3B 核心 + 4.19M 槽位 / 8GB DRAM，150B Tokens）
-- **验证重点**：实测主机 DDR5 Pinned Memory + 双 CUDA Stream 前瞻预取流水线在 PCIe Gen4/Gen5 上的延迟掩蔽率；调优在线熵分块在多语种（中/英/代码/LaTeX）混合语料上的压缩比稳定性。
-- **硬性通过判据**：开启 4.19M 外部 DRAM 记忆库相比纯 HBM 无记忆主干，端到端训练与推理吞吐下降 **不超过 6%**；多语种语料实际压缩比自然落在 **$[5.5\times, 9.0\times]$** 区间内无剧烈漂移。
+### 阶段 2：存储分级吞吐与真实轨迹缓存命中率实测（`DMLC-3.4B` + 16.7M–67.1M 槽位，150B Tokens）
+- **评测重点**：在真实多领域语料推理流上记录 1 GB HBM L1 热槽缓存的稳态 `L1_hits / memory_query_count`，验证第 1 章 70%–85% 命中率假设是否成立；使用 Nsight Systems 实测 PCIe Gen4/Gen5 双流异步 Gather 的延迟掩蔽率与 `mem_sparse=True` 主机端稀疏优化器吞吐。
+- **通过判据（`[设计目标]`）**：开启主机 DDR5 外部记忆相比纯 HBM 无记忆主干端到端吞吐下降 $\le 8\%$；多语种闭合块均长稳定在 $[6.0, 9.0]$ 区间。
 
-### 阶段 3：连续潜空间推理内化与算力 RL（7B 核心 + 16.7M 槽位，500B Pretrain + 30B Post-train）
-- **验证重点**：执行第 2 章渐进式 CoT-to-Latent 课程蒸馏（$s: 0 \to M$）与带单步算力惩罚的 Latent GRPO；绘制“平均循环步数 $\bar{\kappa}$ vs MATH-500 / LiveCodeBench 准确率”测试时算力缩放曲线（Test-Time Compute Scaling Curve）。
-- **硬性通过判据**：在生成可见 Token 数量减少 **70% 以上** 的前提下，MATH-500 与 LiveCodeBench 准确率达到或超过同数据训练的 7B 明文长 CoT 模型；调节推理期停机阈值 $\epsilon_{\text{halt}}$ 可实现平滑单调的准确率增益。
+### 阶段 3：连续潜空间推理内化与算力感知 RL（7B 核心 + 16.7M 槽位，500B Pretrain + 30B Post-train）
+- **评测重点**：执行第 2 章渐进式 CoT-to-Latent 课程蒸馏与算力惩罚 Latent GRPO，实测平均活跃概念步 `active_concept_steps` 与 MATH-500 / LiveCodeBench 准确率的帕累托缩放曲线。
+- **通过判据（`[设计目标]`）**：在输出可见 Token 减少 $\ge 65\%$ 的条件下达到同数据 7B 明文 CoT 基线准确率。
 
-### 阶段 4：旗舰全尺寸训练与越级对决（15B 核心 + 67.1M 槽位 / 68.8GB DRAM，2T+ Tokens）
-- **终极目标**：完成 15B 循环稠密核与 6,710 万槽位外部百科记忆联合训练，在单张 24GB/48GB 显卡 + 128GB 主机内存上实测对决部署在 8×H800 上的 671B 稀疏 MoE：
-  - 长尾事实问答（SimpleQA / PopQA）：依托 67M 槽位外部记忆与实时槽位更新，达到与 671B MoE 持平或更高的事实召回率，且支持微秒级热修复错误事实；
-  - 推理与代码基准（AIME / SWE-bench / GPQA）：依托 1–30 步连续潜空间深度迭代与无损符号残差通路，以不到十分之一的激活算力与百分之一的 HBM 占用达到一线前沿水平。
+### 阶段 4：旗舰 `DMLC-15B` 全尺寸训练与实机硬件指标复核（`DMLC-15B` + 67.1M 槽位，2T+ Tokens）
+- **终极验证**：在单卡 24GB/48GB 工作站与 8×H800 (671B MoE) 上同步实测 SimpleQA/PopQA 长尾问答、动态事实热修复、AIME/SWE-bench 推理准确率，以及**实机端到端延迟（TTFT / TPOT）、峰值显存、PCIe 实际流量与板载功耗计焦耳能耗**，用实测数据逐项回填并核验表 3.2 中的全部理论推算值。

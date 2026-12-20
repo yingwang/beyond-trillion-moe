@@ -1,6 +1,6 @@
 """DMLC: Decoupled Memory, Latent-Recurrence & Concept-Chunking PyTorch Prototype."""
 
-from .memory import ProductKeyExternalMemory, MemoryOutput
+from .memory import EntitySlotRegistry, MemoryOutput, ProductKeyExternalMemory
 from .recurrent_core import LoopedReasoningCore, RecurrentOutput
 from .concept_chunker import (
     CausalLocalEncoder,
@@ -10,17 +10,19 @@ from .concept_chunker import (
     SymbolicResidualDecoder,
 )
 from .losses import (
-    VICRegLoss,
-    PonderKLRegularizer,
     ConditionalFlowMatchingLoss,
     CounterfactualFactPerturber,
+    CounterfactualLossOutput,
     DMLCCompositeLoss,
+    PonderKLRegularizer,
+    VICRegLoss,
 )
 from .model import BeyondMoEConfig, BeyondMoEModel
 
 __all__ = [
     "ProductKeyExternalMemory",
     "MemoryOutput",
+    "EntitySlotRegistry",
     "LoopedReasoningCore",
     "RecurrentOutput",
     "CausalLocalEncoder",
@@ -32,6 +34,7 @@ __all__ = [
     "PonderKLRegularizer",
     "ConditionalFlowMatchingLoss",
     "CounterfactualFactPerturber",
+    "CounterfactualLossOutput",
     "DMLCCompositeLoss",
     "BeyondMoEConfig",
     "BeyondMoEModel",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -16,7 +16,7 @@ from .concept_chunker import (
     SymbolicResidualDecoder,
 )
 from .losses import CounterfactualFactPerturber, DMLCCompositeLoss
-from .memory import ProductKeyExternalMemory
+from .memory import EntitySlotRegistry, ProductKeyExternalMemory
 from .recurrent_core import LoopedReasoningCore
 
 
@@ -29,6 +29,7 @@ class BeyondMoEConfig:
     d_model: int = 256
     local_enc_layers: int = 2
     local_dec_layers: int = 2
+    local_num_heads: Optional[int] = None
     symbolic_window_size: int = 24
 
     # Pillar C: Dynamic Entropy Chunking
@@ -39,6 +40,7 @@ class BeyondMoEConfig:
     # Pillar B: Weight-Tied Looped Reasoning Core
     num_heads: int = 4
     num_core_layers: int = 2
+    core_ffn_mult: float = 2.5
     max_loops: int = 6
     prior_mean_steps: float = 2.8
     halt_eps: float = 0.08
@@ -51,6 +53,9 @@ class BeyondMoEConfig:
     mem_top_k0: int = 12
     mem_top_k: int = 6
     offload_values_to_cpu: bool = False
+    mem_sparse: bool = False
+    mem_approximate_topk: bool = False
+    mem_augment_override_candidates: bool = True
 
 
 class BeyondMoEModel(nn.Module):
@@ -93,6 +98,9 @@ class BeyondMoEModel(nn.Module):
             top_k0=cfg.mem_top_k0,
             top_k=cfg.mem_top_k,
             offload_values_to_cpu=cfg.offload_values_to_cpu,
+            sparse=cfg.mem_sparse,
+            approximate_topk=cfg.mem_approximate_topk,
+            augment_override_candidates=cfg.mem_augment_override_candidates,
         )
 
         # Pillar B: Weight-Tied Looped Reasoning Core with adaptive halting gate
@@ -101,19 +109,21 @@ class BeyondMoEModel(nn.Module):
             num_heads=cfg.num_heads,
             num_core_layers=cfg.num_core_layers,
             max_loops=cfg.max_loops,
+            ffn_mult=cfg.core_ffn_mult,
             halt_eps=cfg.halt_eps,
             prior_mean_steps=cfg.prior_mean_steps,
             external_memory=self.external_memory,
         )
 
         # Pillar C (World Model & Decoder): JEPA/CFM predictor + Symbolic Residual Skip Decoder
+        dec_heads = cfg.local_num_heads if cfg.local_num_heads is not None else cfg.num_heads
         self.world_predictor = LatentWorldPredictor(d_model=cfg.d_model)
         self.symbolic_decoder = SymbolicResidualDecoder(
             vocab_size=cfg.vocab_size,
             d_local=cfg.d_local,
             d_model=cfg.d_model,
             num_layers=cfg.local_dec_layers,
-            num_heads=cfg.num_heads,
+            num_heads=dec_heads,
             window_size=cfg.symbolic_window_size,
         )
 
@@ -128,6 +138,17 @@ class BeyondMoEModel(nn.Module):
             self.ema_pooler.parameters(), self.chunker.pooler.parameters()
         ):
             p_ema.data.mul_(decay).add_(p_online.data, alpha=1.0 - decay)
+
+    def dense_parameters(self) -> Iterator[nn.Parameter]:
+        """Yield all trainable parameters excluding external_memory.value_bank.weight.
+
+        Use with AdamW when mem_sparse=True while updating external_memory via
+        model.external_memory.step_sparse_value_bank(...) or torch.optim.SparseAdam.
+        """
+        value_weight = self.external_memory.value_bank.weight
+        for p in self.parameters():
+            if p.requires_grad and p is not value_weight:
+                yield p
 
     def parameter_breakdown(self) -> Dict[str, int]:
         """Report dense reasoning operator parameters vs external memory bank parameters."""
@@ -150,6 +171,7 @@ class BeyondMoEModel(nn.Module):
         input_ids: torch.Tensor,
         slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         allow_early_exit: Optional[bool] = None,
+        target_slots: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         """Run full four-pillar forward pass.
 
@@ -157,6 +179,7 @@ class BeyondMoEModel(nn.Module):
             input_ids: [B, T] integer token sequence.
             slot_overrides: Optional counterfactual/dynamic memory overrides (idx, val).
             allow_early_exit: Whether recurrent core terminates loops early on threshold.
+            target_slots: Optional [B, S_ov] target slots for factorized addressing loss.
         """
         # 1. Causal local token encoding & dynamic entropy chunking
         u_local = self.local_encoder(input_ids)  # [B, T, d_local]
@@ -173,6 +196,7 @@ class BeyondMoEModel(nn.Module):
             valid_mask=chunk_out.valid_mask,
             slot_overrides=slot_overrides,
             allow_early_exit=allow_early_exit,
+            target_slots=target_slots,
         )
 
         # 4. Macro-concept world-state prediction
@@ -185,20 +209,41 @@ class BeyondMoEModel(nn.Module):
             b_hard=chunk_out.b_hard,
         )
 
+        nat_hit_mask = rec_out.mem_natural_hit_mask
+        nat_hit_rate = (
+            float(nat_hit_mask.float().mean().item())
+            if (nat_hit_mask is not None and nat_hit_mask.numel() > 0)
+            else 0.0
+        )
+
         return {
             "logits": logits,
             "local_logits": chunk_out.local_logits,
             "boundary_probs": chunk_out.boundary_probs,
             "b_hard": chunk_out.b_hard,
+            "b_ste": chunk_out.b_ste,
             "concepts": chunk_out.concepts,
             "concept_valid_mask": chunk_out.valid_mask,
             "chunk_counts": chunk_out.chunk_counts,
+            "closed_token_counts": chunk_out.closed_token_counts,
+            "closed_chunk_mean_len": chunk_out.closed_chunk_mean_len,
+            "tail_len": chunk_out.tail_len,
+            "mean_tail_len": chunk_out.mean_tail_len,
+            "backbone_positions": chunk_out.backbone_positions,
+            "total_backbone_positions": chunk_out.total_backbone_positions,
             "compression_ratio": chunk_out.compression_ratio,
+            "effective_compression_ratio": chunk_out.effective_compression_ratio,
             "recurrent_latent": rec_out.latent_out,
             "step_probs": rec_out.step_probs,
             "expected_steps": rec_out.expected_steps,
             "executed_steps": rec_out.executed_steps,
+            "active_concept_steps": rec_out.active_concept_steps,
+            "memory_query_count": rec_out.memory_query_count,
+            "per_step_active_counts": rec_out.per_step_active_counts,
             "mem_balance_loss": rec_out.mem_balance_loss,
+            "mem_addressing_loss": rec_out.mem_addressing_loss,
+            "mem_natural_hit_mask": nat_hit_mask,
+            "natural_hit_rate": nat_hit_rate,
             "retrieved_indices": rec_out.last_retrieved_indices,
             "pred_next_z": pred_next_z,
             "ema_target_z": ema_target_z,
@@ -211,13 +256,14 @@ def _run_smoke_demo() -> None:
     torch.manual_seed(42)
     cfg = BeyondMoEConfig()
     model = BeyondMoEModel(cfg)
-    criterion = DMLCCompositeLoss(
-        max_loops=cfg.max_loops,
-        prior_mean_steps=cfg.prior_mean_steps,
-        target_compression=cfg.target_compression,
+    criterion = DMLCCompositeLoss.from_config(cfg)
+    registry = EntitySlotRegistry(
+        num_slots=model.external_memory.num_slots, slots_per_entity=2
     )
     cf_helper = CounterfactualFactPerturber(
-        vocab_size=cfg.vocab_size, d_value=cfg.mem_d_value
+        vocab_size=cfg.vocab_size,
+        d_value=cfg.mem_d_value,
+        entity_slot_registry=registry,
     )
 
     breakdown = model.parameter_breakdown()
@@ -227,18 +273,17 @@ def _run_smoke_demo() -> None:
 
     bsz, seq_t = 4, 48
     x = torch.randint(0, cfg.vocab_size, (bsz, seq_t))
-    out = model(x)
+    entity_slots = registry.lookup_from_sequences(x)
+    out = model(x, target_slots=entity_slots)
     losses = criterion(x, out, predictor=model.world_predictor)
 
-    # Counterfactual entity-fact permutation step
+    # Counterfactual entity-fact permutation using independent entity-to-slot table
     fact_pos = torch.tensor([12, 18, 24, 30])
-    retrieved = out["retrieved_indices"]  # [B, C, H_m, top_k]
-    sample_slots = retrieved.reshape(bsz, -1)[:, :4]
     cf_out = cf_helper(
         model=model,
         input_ids=x,
         fact_target_positions=fact_pos,
-        entity_slot_indices=sample_slots,
+        entity_slot_indices=entity_slots,
     )
 
     full_loss = losses["total_loss"] + 0.5 * cf_out.total_cf_loss
@@ -277,9 +322,20 @@ def _run_smoke_demo() -> None:
         ),
     }
 
-    print(f"  dynamic_compression_ratio: {out['compression_ratio']:.2f}x")
     print(
-        f"  mean_expected_ponder_steps: {out['expected_steps'].mean().item():.2f} / {cfg.max_loops}"
+        f"  closed_chunk_mean_len: {out['closed_chunk_mean_len']:.2f} tokens "
+        f"(mean_tail_len={out['mean_tail_len']:.2f}, "
+        f"backbone_positions={out['total_backbone_positions']}, "
+        f"effective_compression={out['effective_compression_ratio']:.2f}x)"
+    )
+    print(
+        f"  mean_expected_ponder_steps: {out['expected_steps'].mean().item():.2f} / {cfg.max_loops} "
+        f"(active_concept_steps={out['active_concept_steps']}, "
+        f"memory_queries={out['memory_query_count']})"
+    )
+    print(
+        f"  pre_override_natural_hit_rate: {cf_out.natural_hit_rate:.2%} "
+        f"(valid_cf_pairs={cf_out.valid_pair_count}/{bsz})"
     )
     print(f"  total_loss: {full_loss.item():.4f} (AR={losses['ar_loss'].item():.4f}, "
           f"CFM={losses['world_cfm_loss'].item():.4f}, CF={cf_out.total_cf_loss.item():.4f})")

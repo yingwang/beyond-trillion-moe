@@ -3,111 +3,152 @@
 ## 1. 设计目标与职责边界划分
 
 在传统稠密或稀疏 MoE 模型中，参数矩阵同时承担两类性质截然不同的计算任务：
-1. **高频通用推理算子（Procedural & Relational Operators）**：句法解析、指代消解、布尔与一阶谓词推演、代数变换、代码控制流追踪、以及“从给定上下文槽位取值并代入模板”的间接寻址能力。这类能力具有极强的代数复合性（Compositionality），所需参数自由度高度紧凑——大量实证表明 3B–15B 稠密权重足以编码完备的语言结构与形式算子。
-2. **低频非结构化静态事实（Declarative Encyclopedic Facts）**：实体属性对 $(e, r, a)$、专有名词拼写、长尾API参数默认值、历史事件精确日期。这类信息几乎没有可压缩的代数规律，其存储容量严格受限于参数矩阵的信息论香农上界（约 1.5–2 bits/parameter）。
+1. **高频通用推理算子（Procedural & Relational Operators）**：句法解析、指代消解、布尔与一阶谓词推演、代数变换、代码控制流追踪、以及“从给定槽位取值并代入模板”的间接寻址能力。这类能力具有较强的代数复合性（Compositionality），所需参数自由度相对紧凑（3.4B–15.0B 稠密算子即可承载丰富的结构化推理电路）。
+2. **低频非结构化静态事实（Declarative Encyclopedic Facts）**：实体属性对 $(e, r, a)$、专有名词拼写、长尾 API 参数默认值、历史事件精确日期。这类信息缺乏可压缩的代数规律，若完全编码进静态权重，其存储容量受限于参数矩阵的信息论上界（约 1.5–2 bits/parameter）。
 
-支柱 A 的核心准则是：**绝不浪费一字节宝贵的 HBM 稠密算子权重去充当静态百科硬盘**。我们将主干推理核固定在 **3B–15B** 稠密规模常驻 HBM，同时外挂一个拥有 $N_{\text{mem}} \in [10^7, 10^8]$ 独立槽位的**可微乘积键外部键值记忆库（Product-Key External KV Memory）**，将其庞大的值矩阵 $\mathcal{V}$ 卸载至廉价大容量 DDR5 DRAM 与 NVMe SSD，并通过**反事实预训练机制**从梯度动力学根源上切断稠密权重死记硬背静态事实的捷径。
+支柱 A 的设计准则是：**将常驻 GPU HBM 的稠密推理主干收敛在 3.4B–15.0B 规模，同时外挂一个拥有 $N_{\text{mem}} \in [10^7, 10^8]$ 独立槽位的可微乘积键外部键值记忆库（Product-Key External KV Memory）**，将其庞大的值矩阵 $\mathcal{V}$ 钉死在主机 DDR5 DRAM（及 NVMe 二级底表）中，并通过**独立实体寻址监督 + 反事实属性置换训练**显式建立从实体查询到外部槽位读取再到目标输出的因果通路。
 
 ```mermaid
 flowchart LR
-    subgraph HBM["GPU HBM3e (紧凑常驻区: ~16-31 GB)"]
-        H["循环核隐状态 z ∈ R^{B×C×d}"] --> QProj["查询投影 + BatchNorm W_q"]
+    subgraph HBM["GPU HBM3e (常驻稠密算子区: 15.01 GB FP8 / 30.02 GB BF16)"]
+        H["活跃未停机概念隐状态 z_act ∈ R^{N_act×d}"] --> QProj["查询投影 + LayerNorm/BN W_q"]
         QProj --> Q1["子查询 q^(1) ∈ R^{d_q/2}"]
         QProj --> Q2["子查询 q^(2) ∈ R^{d_q/2}"]
-        Q1 --> K1["子码本 K^(1) ∈ R^{M×d_q/2} (M=8192, ~4MB)"]
-        Q2 --> K2["子码本 K^(2) ∈ R^{M×d_q/2} (M=8192, ~4MB)"]
-        K1 -->|"Top-k0"| Grid["笛卡尔候选网格 k0×k0 → Top-k 稀疏索引 idx"]
-        K2 -->|"Top-k0"| Grid
-        HotCache["L1 热槽位缓存 + 预取缓冲"] --> Agg["可微稀疏加权聚合 Σ w_r V[idx_r]"]
-        Grid -->|"命中直接读取"| HotCache
-        Agg --> OutProj["门控残差写回 z + α·W_o m"]
+        Q1 --> K1["子码本 K^(1) ∈ R^{M×d_q/2} (M=8192)"]
+        Q2 --> K2["子码本 K^(2) ∈ R^{M×d_q/2} (M=8192)"]
+        K1 -->|"Top-k0 (强制 k0 ≥ min(k, M))"| Grid["精确笛卡尔网格 k0×k0 → Top-k 索引 idx"]
+        K2 -->|"Top-k0 (强制 k0 ≥ min(k, M))"| Grid
+        AddrLoss["O(√N) 子键分解寻址监督 L_addr\n(未命中槽位仍获非零寻址梯度)"] -.-> K1
+        AddrLoss -.-> K2
+        HotCache["设备侧聚簇缓冲 / 可选 L1 热槽缓存"] --> Agg["可微稀疏加权聚合 Σ w_r V[idx_r]"]
+        Grid --> HotCache
+        Agg --> OutProj["门控残差写回 z + tanh(α)·W_o m"]
     end
 
-    subgraph HostMem["Host DDR5 DRAM / CXL / NVMe (海量卸载区: 64 GB - 1 TB)"]
-        DRAM[("外部值表 V ∈ R^{N_mem × d_v}\nN_mem = M² = 6.71×10⁷ 槽位\nINT8/FP16 存储 + 动态槽位热插拔表")]
+    subgraph HostMem["Host CPU DDR5 DRAM (_apply 钉死防迁移 + sparse=True 行稀疏梯度)"]
+        DRAM[("外部值表 V ∈ R^{N_mem × d_v}\nN_mem = M² = 6.71×10⁷ 槽位\n推理 INT8: 68.85 GB | 训练 BF16: 137.44 GB")]
+        Reg["独立实体槽位注册表 EntitySlotRegistry\nφ(e, r) = (i*, j*) 独立于当前检索结果"] --> DRAM
     end
 
-    Grid -.->|"未命中触发 PCIe Gen5 / CXL 异步聚簇 DMA"| DRAM
-    DRAM -.->|"微秒级批量散列拉取"| HotCache
+    Grid -.->|"仅拉取活跃唯一槽位 / 反传仅生成 COO 行稀疏梯度"| DRAM
+    DRAM -.->|"微秒级批量 Gather + 动态槽位热替换"| HotCache
 ```
 
 ---
 
-## 2. 千万槽位 $O(\sqrt{N_{\text{mem}}})$ 乘积键（Product-Key）可微检索数学形式
+## 2. 千万槽位 $O(\sqrt{N_{\text{mem}}})$ 乘积键可微检索与精确 Top-$k$ 完备性条件
 
-若直接对 $N_{\text{mem}} = 6.71 \times 10^7$ 个维度为 $d_q = 256$ 的键向量做精确内积检索，每次查询需要 $1.7 \times 10^{10}$ 次乘加运算并扫描 34 GB 键矩阵，在延迟和带宽上完全不可行。我们采用多头乘积空间分解（Multi-Head Product-Key Decomposition）将检索复杂度从 $O(N_{\text{mem}} d_q)$ 严格降至 $O(\sqrt{N_{\text{mem}}} d_q + k_0^2)$。
+若直接对 $N_{\text{mem}} = 6.71 \times 10^7$ 个维度为 $d_q = 256$ 的键向量做全表内积检索，每次查询需 $1.7 \times 10^{10}$ 次乘加运算并扫描 34 GB 键矩阵。多头乘积空间分解（Multi-Head Product-Key Decomposition）将每次活跃查询的复杂度严格降至 $O(\sqrt{N_{\text{mem}}} d_q + k_0^2)$。
 
 ### 2.1 双子空间笛卡尔积索引构造
 
-令总槽位数 $N_{\text{mem}} = M^2$（例如取 $M = 8192$，则 $N_{\text{mem}} = 8192^2 = 67,108,864$）。对于第 $h \in \{1, \dots, H_m\}$ 个记忆检索头，输入概念隐状态 $z \in \mathbb{R}^d$ 经线性投影与无仿射批归一化（防止部分键长期饥饿死亡）生成查询向量，并沿特征维均分为两个正交子查询：
+令总槽位数 $N_{\text{mem}} = M^2$（取 $M = 8192$，则 $N_{\text{mem}} = 8192^2 = 67,108,864$）。对于第 $h \in \{1, \dots, H_m\}$ 个记忆检索头，仅针对当前循环步**有效且未停机的活跃概念向量** $z \in \mathbb{R}^d$（填充槽位与已停机槽位严格排除在查询与负载均衡统计之外；若有效概念数为 $0$ 则直接跳过检索并返回可微零损失）生成归一化查询向量，并均分为两个子查询：
 
-$$q^{(h)} = \operatorname{BN}\big(W_q^{(h)} z\big) \in \mathbb{R}^{d_q}, \quad q^{(h)} = \big[q^{(h,1)} \;;\; q^{(h,2)}\big], \quad q^{(h,1)}, q^{(h,2)} \in \mathbb{R}^{d_q / 2}$$
+$$q^{(h)} = \operatorname{Norm}\big(W_q^{(h)} z\big) \in \mathbb{R}^{d_q}, \quad q^{(h)} = \big[q^{(h,1)} \;;\; q^{(h,2)}\big], \quad q^{(h,1)}, q^{(h,2)} \in \mathbb{R}^{d_q / 2}$$
 
-每个头维护两组极小的子键码本 $\mathcal{K}^{(h,1)}, \mathcal{K}^{(h,2)} \in \mathbb{R}^{M \times (d_q / 2)}$。任意全局槽位 $n \in \{0, \dots, M^2 - 1\}$ 唯一对应一对二维坐标 $(i, j) = (\lfloor n / M \rfloor, \; n \bmod M)$，其隐式组合键定义为笛卡尔拼接 $k_{i,j}^{(h)} = [\mathcal{K}_i^{(h,1)} \;;\; \mathcal{K}_j^{(h,2)}]$。利用内积可加性：
+每个头维护两组子键码本 $\mathcal{K}^{(h,1)}, \mathcal{K}^{(h,2)} \in \mathbb{R}^{M \times (d_q / 2)}$。任意全局槽位 $n \in \{0, \dots, M^2 - 1\}$ 对应唯一二维坐标 $(i, j) = (\lfloor n / M \rfloor, \; n \bmod M)$，组合键内积满足可加分解：
 
-$$\big\langle q^{(h)}, k_{i,j}^{(h)} \big\rangle = \big\langle q^{(h,1)}, \mathcal{K}_i^{(h,1)} \big\rangle + \big\langle q^{(h,2)}, \mathcal{K}_j^{(h,2)} \big\rangle$$
+$$s^{(h)}_{i,j} = \big\langle q^{(h)}, k_{i,j}^{(h)} \big\rangle = \underbrace{\big\langle q^{(h,1)}, \mathcal{K}_i^{(h,1)} \big\rangle}_{s^{(h,1)}_i} + \underbrace{\big\langle q^{(h,2)}, \mathcal{K}_j^{(h,2)} \big\rangle}_{s^{(h,2)}_j}$$
 
-### 2.2 两阶段精确子集 Top-$k$ 筛选与稀疏可微聚合
+### 2.2 两阶段精确 Top-$k$ 完备性定理与参数校验
 
-1. **子码本粗筛**：分别在两个大小为 $M$ 的子码本上独立取前 $k_0$ 个最高分索引（如 $M=8192, k_0=32$）：
-   $$\mathcal{I}_1 = \operatorname{TopK}_{k_0}\!\Big(\mathcal{K}^{(h,1)} q^{(h,1)}\Big), \quad \mathcal{I}_2 = \operatorname{TopK}_{k_0}\!\Big(\mathcal{K}^{(h,2)} q^{(h,2)}\Big)$$
-2. **候选网格精筛**：由于加法单调性，全局内积最高的 $k$ 个组合键（只要 $k \le k_0$）**数学上必然严格落在容量仅为 $k_0^2$ 的笛卡尔网格 $\mathcal{I}_1 \times \mathcal{I}_2$ 之内**！在 $k_0^2 = 1024$ 个候选中计算精确和分数并选出最终 Top-$k$（例如 $k=16$ 或 $32$）：
-   $$\big\{(i_r, j_r)\big\}_{r=1}^k = \operatorname{TopK}_k\!\Big\{ s^{(1)}_{i} + s^{(2)}_{j} \;\Big|\; i \in \mathcal{I}_1, \; j \in \mathcal{I}_2 \Big\}, \quad \text{idx}_r = i_r M + j_r$$
-3. **温度缩放稀疏读取与门控注入**：
-   $$w_r^{(h)} = \frac{\exp\!\big((s^{(1)}_{i_r} + s^{(2)}_{j_r}) / (\tau \sqrt{d_q})\big)}{\sum_{r'=1}^k \exp\!\big((s^{(1)}_{i_{r'}} + s^{(2)}_{j_{r'}}) / (\tau \sqrt{d_q})\big)}, \quad m^{(h)} = \sum_{r=1}^k w_r^{(h)} \, \mathcal{V}\big[\text{idx}_r\big]$$
-   汇总所有记忆头并通过受控门控写回主干残差流：
+1. **子码本粗筛**：分别在两个大小为 $M$ 的子码本上独立取前 $k_0$ 个最高分索引：
+   $$\mathcal{I}_1 = \operatorname{TopK}_{k_0}\!\big(s^{(h,1)}\big), \qquad \mathcal{I}_2 = \operatorname{TopK}_{k_0}\!\big(s^{(h,2)}\big)$$
+2. **精确性充要边界条件（`k_0 >= min(k, M)`）**：
+   - **定理**：若且唯若 $k_0 \ge \min(k, M)$ 时，对任意实数子分数向量 $s^{(1)}, s^{(2)} \in \mathbb{R}^M$，全局精确前 $k$ 大和分数集合 $\operatorname{TopK}_k\{s^{(1)}_i + s^{(2)}_j \mid 0 \le i, j < M\}$ **必然完全落在笛卡尔网格 $\mathcal{I}_1 \times \mathcal{I}_2$ 之内**（证明：若某全局前 $k$ 元素 $(i^*, j^*)$ 满足 $i^* \notin \mathcal{I}_1$，则至少存在 $k_0$ 个索引 $i \in \mathcal{I}_1$ 满足 $s^{(1)}_i + s^{(2)}_{j^*} \ge s^{(1)}_{i^*} + s^{(2)}_{j^*}$，当 $k_0 \ge k$ 时这与 $(i^*, j^*)$ 位列全局前 $k$ 矛盾）。
+   - **反例警示**：一旦违背该条件（例如 $M=3, k_0=2, k=3$，令 $s^{(1)}=[3,2,1], s^{(2)}=[4,0,-1]$），全局精确前 3 槽位为索引 `[0, 3, 6]`（得分 `7, 6, 5`），而 $2 \times 2$ 截断网格仅覆盖 `{0,1} × {0,1}`，会漏掉槽位 `6 = (2, 0)` 并错误返回 `[0, 3, 1]`（得分 `7, 6, 3`）。
+   - **代码强制校验**：`ProductKeyExternalMemory` 默认强制断言 `top_k0 >= min(top_k, sub_codebook_size)`，违反时立即抛出 `ValueError`（仅在用户显式指定 `approximate_topk=True` 时允许近似网格搜索）。
+3. **温度缩放稀疏读取与门控写回**：
+   $$w_r^{(h)} = \frac{\exp\!\big((s^{(h,1)}_{i_r} + s^{(h,2)}_{j_r}) / (\tau \sqrt{d_q})\big)}{\sum_{r'=1}^k \exp\!\big((s^{(h,1)}_{i_{r'}} + s^{(h,2)}_{j_{r'}}) / (\tau \sqrt{d_q})\big)}, \qquad m^{(h)} = \sum_{r=1}^k w_r^{(h)} \, \mathcal{V}\big[\text{idx}_r\big]$$
    $$z \leftarrow z + \tanh(\alpha_{\text{mem}}) \cdot W_o \Big(\frac{1}{H_m}\sum_{h=1}^{H_m} m^{(h)}\Big)$$
 
-注意算力与显存账本：即使 $N_{\text{mem}} = 6.71 \times 10^7$，子键码本总大小仅为 $2 \times H_m \times 8192 \times 128 \times 2\text{ Bytes} \approx 16\text{ MB}$，可完全常驻 GPU L2 Cache / HBM；单概念步检索仅需 $2 \times 4 \times 8192 \times 128 \approx 8.4\text{ MFLOPs}$，不足一次 15B 主干层前向算力的 **0.03%**。
+子键码本总大小在 $H_m=4, M=8192, d_q=256$（BF16）下仅为 $2 \times 4 \times 8192 \times 128 \times 2\text{ B} = 16.78\text{ MB}$（`[原型实测]`），可完整常驻 GPU HBM / L2；单活跃概念步检索仅需约 $8.4\text{ MFLOPs}$（`[理论推算]`）。
 
 ---
 
-## 3. DRAM / NVMe 分级存储驻留与零阻塞异步预取流水线
+## 3. 主机内存常驻机制、训练 vs 推理内存分项账本与异步预取边界
 
-外部值表 $\mathcal{V} \in \mathbb{R}^{N_{\text{mem}} \times d_v}$ 若取 $N_{\text{mem}} = 6.71 \times 10^7, d_v = 1024$，采用每槽位分组 INT8 量化（附 FP16 缩放因子）时总体积为 **68.8 GB**，恰好可完整放入单台服务器或高端工作站的 128 GB 双通道/八通道 DDR5 主机内存中；若扩展至 $N_{\text{mem}} = 2.68 \times 10^8$（2.68 亿槽位，约 275 GB），则以 DDR5 作为二级缓存、PCIe Gen5 NVMe SSD 作为三级底表。
+### 3.1 防止 `.to(device)` 误迁移与行稀疏梯度实现（`[原型实测]`）
 
-为什么跨 PCIe Gen5 / CXL 读取 DRAM 不会拖慢推理吞吐？关键在于**概念级分块（支柱 C）与循环层间预取窗口（支柱 B）的协同隐藏**：
+在标准 PyTorch `nn.Module` 中，简单在初始化时将 `nn.Embedding` 创建在 `cpu` 上并不能实现真正的主机卸载：一旦外层调用 `model.to("cuda")` 或 `model.to("meta")`，默认 `Module._apply` 会把数千万槽位的值表一并搬进 GPU HBM 导致显存瞬间溢出；同时默认反向传播会分配形状为 $[N_{\text{mem}}, d_v]$ 的稠密梯度张量。`src/dmlc/memory.py` 通过两项机制彻底解决该问题：
 
-1. **查询频度削减 $8\times$**：外部记忆检索仅在压缩后的概念块级别触发，而非每个 Token 触发。
-2. **数据搬运量极小**：单概念步在 $H_m = 4, k = 16$ 下最多触碰 $64$ 个槽位，总有效载荷仅 $64 \times 1024\text{ B} = 64\text{ KB}$。在 PCIe Gen5 $\times 16$（单向 64 GB/s）链路上，纯传输耗时仅 **1.0 微秒（$\mu\text{s}$）**；加上主机内存页锁定（Pinned Memory）零拷贝 Gather 内核开销，端到端延迟约 $4\text{--}8\;\mu\text{s}$。
-3. **跨层前瞻预取（Lookahead Query Prefetching）**：在第 $l$ 层（或第 $k$ 个循环步起始处）提前利用归一化前驱状态 $z_{\text{pre}}$ 算出子码本索引 $\text{idx}_{1:k}$ 并发射异步 CUDA Stream DMA 拷贝请求，经过 2 层稠密自注意力与算子层（耗时约 $150\text{--}400\;\mu\text{s}$）后再消费 $\mathcal{V}[\text{idx}_{1:k}]$，可将 PCIe 访存延迟 **100% 掩蔽在 GPU 计算时间片之下**。
-4. **Zipf 幂律热槽位缓存与训练期稀疏优化器**：自然语言实体访问服从显著的 Zipf 分布。在 HBM 中划出 1 GB 作为 L1 LRU/LFU 热槽位缓存（容纳约 $10^6$ 个高频槽位），实测缓存命中率可达 72%–85%。在预训练阶段，$\mathcal{V}$ 使用主机端异步 Sparse Adam / Row-wise Adagrad（仅更新当前批次命中的唯一索引集合 $\mathcal{U}_{\text{batch}}$，无需动量全表扫描），彻底避免数十 GB 梯度在 PCIe 上的全量同步。
+1. **重写 `_apply` 钉死主机存储**：当 `offload_values_to_cpu=True` 时，`ProductKeyExternalMemory._apply` 将父级递归设备/精度变换仅应用于查询投影、输出投影与子键码本，强制保持 `value_bank` 驻留在 `cpu` 上（对 `value_bank` 仅透传纯浮点精度转换而不改变其 `cpu` 设备归属），仅将当前批次活跃检索命中的稀疏行复制到加速器侧参与加权聚合。
+2. **行稀疏梯度（`sparse=True`）与稠密/稀疏参数分离**：开启 `mem_sparse=True` 时，`value_bank` 使用 `nn.Embedding(..., sparse=True)`，反向传播仅针对本步实际读取的槽位索引生成 `torch.sparse_coo` 行稀疏梯度，内存复杂度从 $O(N_{\text{mem}} d_v)$ 降至 $O(N_{\text{active}} H_m k \cdot d_v)$。`BeyondMoEModel.dense_parameters()` 将稠密算子参数与 `value_bank.weight` 分离，支持稠密算子使用标准 `AdamW`，而外部值表通过 `step_sparse_value_bank()` 或 `torch.optim.SparseAdam` 在主机 CPU 上原地稀疏更新。
+
+### 3.2 外部记忆库（$N_{\text{mem}} = 8192^2 = 67,108,864, \; d_v = 1024$）推理与训练内存独立核算表
+
+| 运行模式与张量分项 | 数据格式 / 稀疏形态 | 精确字节数 (GiB / 十进制 GB) | 驻留位置 | 证据等级与说明 |
+| :--- | :--- | :--- | :---: | :--- |
+| **量化推理模式：外部值表 $\mathcal{V}$** | INT8 权重 + 每槽位 FP16 缩放因子 | **64.125 GiB (68.85 GB)** | 主机 DDR5 DRAM | `[理论推算]`：$6.71\times 10^7 \times (1024 + 2)$ Bytes，单机 128GB 内存可容纳 |
+| **预训练模式：外部值表主权重 $\mathcal{V}$** | BF16 / FP16 工作表（或 FP32 主表） | **128.00 GiB (137.44 GB)**（FP32: **274.88 GB**） | 主机 DDR5 DRAM | `[理论推算]`：训练期需 256GB–512GB 主机内存服务器（非 128GB 推理机） |
+| **预训练模式：单步反向梯度 $\nabla_{\mathcal{V}}\mathcal{L}$** | `sparse=True` 行稀疏 COO 梯度 | **~16–64 MB / 步**（若用稠密梯度则需 **137.44 GB**） | 主机 DDR5 DRAM | `[原型实测]` 机制 + `[理论推算]` 容量（按每步 $10^4$ 活跃查询 $\times 64$ 槽位计） |
+| **预训练模式：主机稀疏优化器状态** | Row-wise Adagrad (1 状态) / SparseAdam (2 状态) | **137.44 GB** (Row-wise FP16/FP32 均方) 或 **274.88 GB** | 主机 DDR5 DRAM / NVMe | `[理论推算]`：仅对当前批次非零梯度行 `coalesce()` 后原地更新 |
+
+### 3.3 跨 PCIe 异步预取与缓存命中率的可检验假设边界
+
+- **带宽与延迟核算（`[理论推算]`）**：外部记忆查询仅在 $5\times\text{--}10\times$ 压缩后的活跃概念步触发。单活跃概念步在 $H_m=4, k=16$（INT8/BF16）下最多读取 $64\text{--}128\text{ KB}$ 有效载荷；在 PCIe Gen5 $\times 16$（单向峰值 64 GB/s）链路上纯传输时间约 $1\text{--}2\;\mu\text{s}$，配合跨层前瞻预取（Lookahead Prefetching）可与稠密层计算重叠。
+- **L1 热槽位缓存命中率假设（`[设计目标 / 待实测假设]`）**：若在 GPU HBM 中划出 1 GB 作为 L1 LRU/LFU 热槽缓存（约容纳 $5\times 10^5\text{--}10^6$ 个槽位），在实体访问服从幂律指数 $\alpha_{\text{Zipf}} \in [1.05, 1.20]$ 的自然语言负载下，解析积分给出的稳态缓存命中率预期区间为 **70%–85%**。**证据边界声明**：本仓库当前仅提供架构原型，尚未附带真实大规模语料检索轨迹的缓存命中率实测日志；该指标须在阶段 2（见第 4 章）通过在 Wikipedia + FineWeb 真实查询流上记录冷启动后每百万次查询的 `L1_hits / memory_query_count` 实测检验。
 
 ---
 
-## 4. 反事实实体/事实置换预训练（Counterfactual Permutation）与信息论证明
+## 4. 反事实属性置换训练、信息论前提边界与子键寻址监督
 
-仅仅提供外部记忆硬件接口**并不能自动阻止稠密主干死记硬背**。如果在预训练语料中，“法国的首都是巴黎”重复出现一万次且静态不变，稠密 FFN 层的梯度下降依然会迅速在自身矩阵中刻下 `法国 + 首都 -> 巴黎` 的硬编码映射，导致外部记忆层退化为可有可无的装饰品，事后修改外部槽位时模型依旧固执输出旧答案（知识冲突下偏信内部权重）。
+仅仅外挂大容量键值表**并不会自动阻止稠密主干在内部 FFN 中记忆高频事实**。支柱 A 通过**独立实体槽位注册 + 子键分解寻址监督 + 反事实属性置换**协同训练外部读取通路，同时严格界定其信息论保证的适用前提与推论边界。
 
-为根治这一顽疾，支柱 A 引入**预训练反事实实体/事实置换（Counterfactual Entity/Fact Permutation）与动态槽位同步注入机制**。
+### 4.1 信息论条件熵命题及其精确前提与逻辑边界
 
-### 4.1 形式化构造
+**命题 1.1（反事实槽位依赖性命题）**：设某同质实体类型对应的候选属性池为 $\mathcal{A}_\tau$（基数 $|\mathcal{A}_\tau| = S \ge 2$），模型全部静态参数为 $\theta_{\text{dense}}$。当且仅当同时满足以下三项统计前提时：
+1. **属性边缘均衡性**：目标属性在 $\mathcal{A}_\tau$ 上服从均匀边缘分布 $\operatorname{Unif}(\mathcal{A}_\tau)$；
+2. **跨样本/跨轮次独立随机指派**：每次采样时，目标实体 $e$ 的反事实属性 $A_{\text{cf}}(e)$ 从 $\mathcal{A}_\tau$ 中独立均匀抽取（或在大规模实体池 $|\mathcal{E}_\tau| = S \gg B$ 上每次独立均匀采样随机置换，且不向前缀暴露同批次配对实体的已知属性）；
+3. **上下文前缀非泄漏性**：输入前缀 $x_{\le t}$ 仅包含查询实体与关系 $(e, r)$，不包含任何在读取 $\mathcal{V}^{(\pi)}$ 前即可推断出 $A_{\text{cf}}(e)$ 的旁路线索；
 
-设训练文档或批次中包含结构化实体-关系-属性三元组集合 $\mathcal{F} = \{(e_i, r_i, a_i)\}_{i=1}^m$（由轻量命名实体链接器或合成知识图谱对齐提取）。在每个训练步中，以概率 $p_{\text{cf}} \in [0.3, 0.5]$ 在同类型实体等价类 $\mathcal{E}_{\tau}$ 上采样随机置换双射 $\pi \sim \operatorname{Unif}(\operatorname{Sym}(\mathcal{E}_{\tau}))$（满足无不动点错位或均匀随机重排）：
+此时，在仅给定前缀 $x_{\le t}$ 与静态参数 $\theta_{\text{dense}}$、不读取动态外部槽位 $\mathcal{V}^{(\pi)}$ 的条件下，目标属性的条件熵为：
 
-1. **语料反事实重写**：将输入与目标文本序列 $x$ 中所有受控事实关联属性值同步替换为置换后属性，得到反事实序列 $\tilde{x}^{(\pi)}$（例如在同一上下文段落内构造自洽的反事实世界：将 `(澜沧江, 发源地, 青海杂多县)` 动态置换为 `(澜沧江, 发源地, 瑞士阿尔卑斯圣哥达山口)`，且段落后续涉及该地理特征的推理保持逻辑自洽）。
-2. **外部记忆动态槽位同步覆写（Dynamic Slot Injection）**：为当前样本关联一组样本级动态外部记忆覆写表 $\Delta \mathcal{V}^{(\pi)}$，使得对应实体-关系键指向的槽位值精确更新为新属性编码 $\mathcal{V}^{(\pi)}[\phi(e_i, r_i)] = \operatorname{Enc}_{\text{val}}(a_{\pi(i)})$。
+$$H\big(A_{\text{cf}}(e) \;\big|\; x_{\le t}, \theta_{\text{dense}}\big) = \log S, \qquad H\big(A_{\text{cf}}(e) \;\big|\; x_{\le t}, \theta_{\text{dense}}, \mathcal{V}^{(\pi)}\big) = 0$$
 
-### 4.2 信息论不可记忆性定理（Impossibility of Dense Rote Memorization）
+因此，任何完全忽略外部槽位 $\mathcal{V}^{(\pi)}$ 的预测器在反事实分布上的期望交叉熵下界恒不低于 $\log S$；唯有读取 $\mathcal{V}^{(\pi)}[\phi(e, r)]$ 的模型才能将反事实交叉熵降至 $0$。
 
-**命题 1.1**：设稠密主干与局部编解码器的全部静态参数为 $\theta_{\text{dense}}$，某类同质属性集合为 $\mathcal{A}_\tau$（基数 $|\mathcal{A}_\tau| = S \gg 1$）。当置换 $\pi$ 在对称群 $\operatorname{Sym}(\mathcal{E}_\tau)$ 上均匀采样时，给定纯文本前缀 $(e, r)$ 与静态权重 $\theta_{\text{dense}}$（不读取外部记忆 $\mathcal{V}^{(\pi)}$），目标属性随机变量 $A_\pi = a_{\pi(e)}$ 的条件互信息严格为零：
+> **关键退化情形与逻辑边界辨析（避免过度外推）**：
+> 1. **小批量无不动点错位的退化效应**：若仅在两个已知具有不同属性 $\{a_1, a_2\}$ 的实体间强制执行无不动点错位（Derangement），则唯一合法置换就是互换 $(a_1 \leftrightarrow a_2)$，给定实体身份及该二元属性集后新属性是确定性的，条件熵退化为 $0$ 而非 $\log 2$。同理，对小批次施加固定偏移的 `torch.roll` 仅是一种低开销的批内异属性供体近似。为此，`CounterfactualFactPerturber` 显式检索批内**属性值严格不同**的供体样本进行配对（`_select_distinct_donors`），对批内所有候选属性完全相同的退化样本直接跳过（`valid_pair_count = 0` 时返回可微零损失，绝不产生伪梯度）；在正式大规模预训练中则应从全局大属性池 $\mathcal{A}_\tau$ ($S \gg 1$) 独立随机采样反事实属性值。
+> 2. **“必须读槽位”不等于“稠密权重彻底遗忘旧事实”**：即便上述理想条件完全满足，$H(A_{\text{cf}} \mid x_{\le t}) = \log S$ 在逻辑上严格证明的也是**“要最小化反事实风险，模型必须读取并信任外部槽位 $\mathcal{V}^{(\pi)}$”（Slot-Reliance Necessity）**，而**不能从数学上直接推出静态稠密权重 $\theta_{\text{dense}}$ 内部不再保留任何自然语料中的历史统计相关性**。稠密权重是否仍残留内部事实偏置，必须通过训练后冻结主干的探针与零样本热替换冲突测试（见 4.4 节）实证检验。
 
-$$I\big(A_\pi \;;\; (e, r) \;\big|\; \theta_{\text{dense}}\big) = 0, \qquad H\big(A_\pi \;\big|\; e, r, \theta_{\text{dense}}\big) = \log S$$
+### 4.2 独立实体槽位注册表与 $O(\sqrt{N_{\text{mem}}})$ 子键分解寻址损失
 
-而条件于外部记忆库 $\mathcal{V}^{(\pi)}$ 时，条件熵降至零：
+在早期朴素实现中，若直接从模型前向传播已经命中的 `retrieved_indices` 中挑一个槽位做反事实覆写，会产生严重的自证循环：当实体 $(e, r)$ 的真实目标槽位 $\phi(e, r)$ 尚未进入当前 Top-$k$ 检索集（即 `natural_hit_rate = 0%`）时，仅覆写外部值表中未被检索到的槽位不会改变前向输出，导致损失对查询投影和子码本的梯度恒为零，模型永远学不会去正确地址查表！
 
-$$H\big(A_\pi \;\big|\; e, r, \theta_{\text{dense}}, \mathcal{V}^{(\pi)}\big) = 0$$
+`src/dmlc/memory.py` 与 `src/dmlc/losses.py` 通过三步解耦彻底打通未命中寻址学习：
 
-**推论（死记硬背惩罚效应）**：任何试图在 $\theta_{\text{dense}}$ 内部将 $(e, r)$ 偏置向真实世界单一静态值 $a_e$ 的模型（令其给 $a_e$ 分配内部先验概率 $q > 1/S$），在反事实采样分布下的期望交叉熵下界为：
+1. **独立实体到槽位确定性注册（`EntitySlotRegistry`）**：通过与模型当前检索结果完全解耦的确定性哈希/注册表 $\phi: (e, r) \mapsto n^* \in \{0, \dots, M^2-1\}$（唯一分解为行子键 $i^* = \lfloor n^*/M \rfloor$ 与列子键 $j^* = n^* \bmod M$）指定目标事实的权威存储地址，并在注入覆写前记录无辅助状态下的**真实自然命中率（Pre-Override Natural Hit Rate）**。
+2. **$O(\sqrt{N_{\text{mem}}})$ 子键分解寻址交叉熵（Factorized Sub-Key Addressing Loss）**：无需枚举 $M^2$ 全表，直接在事实对应概念步上对两个大小为 $M$ 的子码本施加精确对数似然监督：
+   $$\mathcal{L}_{\text{addr}}\big(z, (i^*, j^*)\big) = -\frac{1}{H_m}\sum_{h=1}^{H_m}\left(\log \frac{\exp(s^{(h,1)}_{i^*}/\tau_a)}{\sum_{i=0}^{M-1} \exp(s^{(h,1)}_i/\tau_a)} + \log \frac{\exp(s^{(h,2)}_{j^*}/\tau_a)}{\sum_{j=0}^{M-1} \exp(s^{(h,2)}_j/\tau_a)}\right)$$
+   即便目标槽位 $n^*$ 当前完全未落入 Top-$k$（`natural_hit = False`），$\mathcal{L}_{\text{addr}}$ 依然对查询投影 $W_q$、主干隐状态 $z$ 以及目标子键 $\mathcal{K}^{(h,1)}_{i^*}, \mathcal{K}^{(h,2)}_{j^*}$ 提供精确非零梯度，迅速将 $(i^*, j^*)$ 拉入 Top-$k_0 \times k_0$ 检索网格。
+3. **训练期覆写候选去重并集（Override Candidate Augmentation）**：在提供 `slot_overrides` 的反事实前向分支中，将受控槽位并入去重后的 Top-$k$ 候选集参与真实子键内积 Softmax 加权，使外部值编码器 $\operatorname{Enc}_{\text{val}}(a_{\text{cf}})$ 与主干输出头在寻址收敛初期即可同步获得端到端梯度；而在推理部署期调用 `hot_swap_slots` 时完全关闭任何辅助候选注入，纯粹依赖模型自然 Top-$k$ 检索命中。
 
-$$\mathbb{E}_{\pi}\big[-\log q_\theta(A_\pi \mid e, r)\big] \ge -\frac{1}{S}\log q - \frac{S-1}{S}\log\frac{1-q}{S-1} > \log S$$
+### 4.3 为什么纯 KL 散度下界会失效？—— 定向改答翻转与对数几率偏移损失
 
-即：**稠密权重背得越牢，在反事实批次上的交叉熵损失反而越高**。最小化联合训练目标的唯一全局最优解，是让 $\theta_{\text{dense}}$ 学习纯粹的寻址与组合函数 $f_{\theta_{\text{dense}}}\big((e, r), \mathcal{V}^{(\pi)}\big) = \text{deref}\big(\mathcal{V}^{(\pi)}, \text{hash}(e, r)\big)$。
+仅要求槽位热替换前后输出分布满足 $D_{\text{KL}}(p_{\text{base}} \parallel p_{\text{cf}}) \ge \gamma_{\text{margin}}$ **无法保证模型真正改答目标新事实**！
+- **精确反例**：设词表包含 3 个候选词（索引 `0` 为旧答案，索引 `2` 为新答案），令原始分布 $p_{\text{base}} = [0.900, 0.099, 0.001]$，槽位覆写后分布变为 $p_{\text{cf}} = [0.900, 0.001, 0.099]$。此时：
+  $$D_{\text{KL}}(p_{\text{base}} \parallel p_{\text{cf}}) \approx 0.4503 > 0.25$$
+  纯 KL 边际损失已经降为 **0**，但模型仅在两个非首选次要候选词之间洗牌了微小概率质量，首选预测 $\arg\max p_{\text{cf}} = 0$ **纹丝未动**！
 
-### 4.3 反事实置换一致性损失方程
+为此，我们将反事实槽位覆写敏感度监督升级为**定向改答翻转边际 + 相对对数几率偏移损失**（`compute_target_flip_and_shift_loss`）。设保持前缀 $x_{\le t}$ 不变、仅覆写 $\mathcal{V} \to \mathcal{V}^{(\pi)}$ 前后的输出对数几率分别为 $\ell^{\text{base}}_t, \ell^{\text{cf}}_t \in \mathbb{R}^{|V|}$，原事实词为 $y_{\text{orig}}$，新目标事实词为 $y_{\text{cf}} \ne y_{\text{orig}}$：
 
-在实现层面，除常规序列自回归损失外，我们对原始事实批次 $(x, \mathcal{V})$ 与置换反事实批次 $(\tilde{x}^{(\pi)}, \mathcal{V}^{(\pi)})$ 施加双重目标：
+1. **Top-1 目标胜出边际项（Target Top-1 Flip Margin）**：记除 $y_{\text{cf}}$ 外所有竞争词的最大对数几率为 $\ell^{\text{cf}}_{\text{best\_other}} = \max_{v \ne y_{\text{cf}}} \ell^{\text{cf}}_{t, v}$，强制 $y_{\text{cf}}$ 以边际 $\gamma_{\text{flip}}$ 成为严格全局第一名：
+   $$\mathcal{L}_{\text{flip}} = \max\!\big(0, \; \gamma_{\text{flip}} - (\ell^{\text{cf}}_{t, y_{\text{cf}}} - \ell^{\text{cf}}_{\text{best\_other}})\big)$$
+2. **定向对数几率翻转项（Directional Log-Odds Shift）**：强制新旧事实的相对对数几率差 $(\ell_{y_{\text{cf}}} - \ell_{y_{\text{orig}}})$ 在槽位覆写后相对于基线正向跃升至少 $\gamma_{\text{shift}}$，并叠加目标交叉熵 $-\log p_{\text{cf}}(y_{\text{cf}})$：
+   $$\mathcal{L}_{\text{shift}} = \max\!\Big(0, \; \gamma_{\text{shift}} - \big[(\ell^{\text{cf}}_{t, y_{\text{cf}}} - \ell^{\text{cf}}_{t, y_{\text{orig}}}) - (\ell^{\text{base}}_{t, y_{\text{cf}}} - \ell^{\text{base}}_{t, y_{\text{orig}}})\big]\Big)$$
 
-$$\mathcal{L}_{\text{CF}} = \mathbb{E}_{\pi}\Big[ -\sum_{t \in \mathcal{T}_{\text{fact}}} \log p_\theta\big(\tilde{x}^{(\pi)}_{t+1} \;\big|\; \tilde{x}^{(\pi)}_{\le t}, \mathcal{V}^{(\pi)}\big) \Big] + \lambda_{\text{sens}} \max\!\Big(0, \; \gamma_{\text{margin}} - D_{\text{KL}}\big(p_\theta(\cdot \mid x_{\le t}, \mathcal{V}) \;\big\|\; p_\theta(\cdot \mid x_{\le t}, \mathcal{V}^{(\pi)})\big)\Big)$$
+总反事实联合损失为（仅在有效异属性配对集 $\mathcal{P}_{\text{valid}}$ 上平均）：
 
-其中第二项**记忆敏感度边际损失（Memory-Sensitivity Margin Loss）**显式要求：当保持输入前缀 $x_{\le t}$ 完全不变、仅在后台热替换外部记忆槽位 $\mathcal{V} \to \mathcal{V}^{(\pi)}$ 时，事实预测位置的输出分布必须发生幅度不低于 $\gamma_{\text{margin}}$ 的响应偏移。这直接保证了部署后**零梯度热更新知识（Zero-Shot Fact Hot-Swapping）**的 100% 可控性。
+$$\mathcal{L}_{\text{CF}} = \mathcal{L}_{\text{CE}}^{\text{perm}} + \lambda_{\text{sens}}\big(\mathcal{L}_{\text{CE}}^{\text{override}}(y_{\text{cf}}) + \mathcal{L}_{\text{flip}} + 0.5\mathcal{L}_{\text{shift}}\big) + \lambda_{\text{addr}}\mathcal{L}_{\text{addr}}$$
+
+在上述 `[0.900, 0.001, 0.099]` 非目标洗牌反例中，尽管纯 KL 高达 `0.4503`，但 $\ell^{\text{cf}}_{y_{\text{cf}}} - \ell^{\text{cf}}_{\text{best\_other}} = \ln(0.099 / 0.900) \approx -2.207 < 0$，$\mathcal{L}_{\text{flip}}$ 立即产生超过 $2.7$ 的强纠偏惩罚！
+
+### 4.4 零梯度事实热替换的可证伪评测协议（取代“100% 可控”绝对化表述）
+
+我们将“冻结稠密主干、仅通过 `hot_swap_slots` 修改外部槽位即可实时可控更新知识”明确界定为一项**可证伪的工程与科学假设（`[设计目标]`，其中微型合成问答闭环已在 `tests/test_architecture.py` 中 `[原型实测]` 通过）**。在任何规模的模型上验证该假设时，必须拆分为以下四项正交指标独立报告：
+
+1. **自然槽位命中率（Pre-Edit Natural Hit Rate）**：不开启任何候选注入辅助时，查询实体 $(e, r)$ 在推理核各循环步自然检索命中注册槽位 $\phi(e, r) \in \operatorname{TopK}$ 的比例；
+2. **目标改答翻转率（Target Answer Flip Accuracy）**：冻结全部稠密参数、执行 `hot_swap_slots([φ(e, r)], Enc(a_new))` 后，贪心解码首选答案从 $a_{\text{old}}$ 精确翻转为 $a_{\text{new}}$ 的比例；
+3. **多跳组合传播率（Multi-Hop Propagation Accuracy）**：修改 $(e, r_1) \mapsto a_{\text{new}}$ 后，依赖 $a_{\text{new}}$ 二次属性的间接问答准确率；
+4. **无关事实不变性 / 副作用率（Unrelated-Entity Invariance & Locality）**：热替换实体 $e_1$ 的槽位前后，其他未修改实体 $e_2 \ne e_1$ 的首选答案保持完全不变的比例（目标误伤率 $< 0.5\%$）。

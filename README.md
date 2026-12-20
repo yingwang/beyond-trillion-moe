@@ -4,7 +4,7 @@
 
 当前主流前沿模型通过将稀疏混合专家（Sparse MoE）扩展至 671B–2.8T 参数规模来换取知识容量与基准分数，但这一路线正同时撞上三堵物理墙：**FFN 静态记忆与逻辑算子的强耦合导致 HBM 容量爆炸**、**浅层固定前向深度迫使模型依赖冗长明文思维链（CoT）传递中间状态**、以及**逐 Token 等步长自回归在低熵文本跨度上浪费 80% 以上的主干 FLOPs 与 KV-Cache 带宽**。
 
-本仓库提出并形式化验证了一种四支柱替代架构：**以 3B–15B 紧凑稠密循环核心承载纯推理算子，将百科知识卸载至驻留 DRAM/NVMe 的千万槽位可微乘积键外部记忆库，并在 5x–10x 动态压缩的连续概念潜空间中按需分配自适应思考步数。**
+本仓库提出并形式化检验了一种四支柱替代架构：**以 3.4B–15.0B 紧凑稠密循环核心承载纯推理算子，将百科知识卸载至驻留主机 DRAM/NVMe 的千万槽位可微乘积键外部记忆库，并在 5×–10× 动态压缩的连续概念潜空间中按需分配自适应思考步数。**
 
 ---
 
@@ -15,54 +15,61 @@ flowchart TB
     subgraph InputLayer["支柱 C-1：因果局部编码与熵引导动态分块"]
         X["输入 Token / Byte 流 x_{1:T}"] --> LocEnc["轻量因果局部编码器 E_loc"]
         LocEnc --> Surp["局部惊奇度 / 条件熵估计器 I_t, H_t"]
-        LocEnc --> Pool["因果边界掩码概念池化"]
-        Surp -->|"尖峰触发闭合边界 b_t ∈ {0,1}"| Pool
+        LocEnc --> Pool["O(B·T·d) 分段归约概念池化"]
+        Surp -->|"STE 硬边界耦合门控 b_t ∈ {0,1}"| Pool
     end
 
     subgraph CoreLayer["支柱 B & A：共享权重潜空间循环核心 + 外部可微记忆库"]
-        Pool -->|"概念序列 Z_{1:C} (5x-10x 时间压缩)"| LoopCore["共享权重循环 Transformer 核 F_θ (3B-15B)"]
-        LoopCore <-->|"自适应停机门 Ponder Gate (1-2 步 vs 10-30 步)"| LoopCore
-        LoopCore -->|"子空间笛卡尔积查询 q^(1), q^(2)"| PKM["Product-Key 索引层 (常驻 HBM, O(√N))"]
-        PKM <-->|"Top-k 稀疏槽位异步预取 / 热缓存"| ExtBank[("千万槽位外部 KV 记忆库 V (驻留 DDR5 DRAM / NVMe)")]
+        Pool -->|"已闭合概念序列 Z_{1:C} (5x-10x 时间压缩)"| LoopCore["共享权重循环 Transformer 核 F_θ (3.4B-15.0B)"]
+        LoopCore <-->|"几何停机门 (支持 1 步早退 + 停机后状态严格冻结)"| LoopCore
+        LoopCore -->|"仅打包未停机活跃概念 → O(√N) 子键查询"| PKM["Product-Key 索引层 (常驻 HBM, 精确 Top-k 保证)"]
+        PKM <-->|"活跃槽位稀疏读取 / 行稀疏梯度回传"| ExtBank[("千万槽位外部 KV 记忆库 V (主机 CPU DRAM 常驻钉死 / NVMe)")]
     end
 
     subgraph WorldLayer["支柱 C-2 & D：潜世界状态预测与防坍缩正则"]
         LoopCore --> CFM["JEPA 潜轨迹预测 / 条件流匹配头 v_ψ"]
-        Pool -.->|"动量更新 stop-grad"| EMATarget["EMA 目标概念编码器 + VICReg 协方差正则"]
-        CFM -.->|"流匹配速度场损失 L_CFM"| EMATarget
+        Pool -.->|"动量更新 stop-grad"| EMATarget["EMA 目标概念编码器 + 严格有效掩码 VICReg"]
+        CFM -.->|"有效概念转移流匹配损失 L_CFM"| EMATarget
     end
 
     subgraph OutputLayer["支柱 C-3：细粒度符号残差局部解码"]
-        CFM -->|"因果对齐概念预测 Ẑ_{m(t)+1}"| SymDec["轻量局部自回归解码器 D_loc"]
-        LocEnc ===>|"滑窗符号残差跳连通路 (精确代码/公式/标识符无损直通)"| SymDec
+        CFM -->|"因果对齐概念预测 Ẑ_{m(t)+1} (含 z_BOS)"| SymDec["轻量局部自回归解码器 D_loc"]
+        LocEnc ===>|"O(T·W) 分块局部滑窗符号残差通路 (零 T×T 掩码分配)"| SymDec
         SymDec --> Y["输出下一 Token 分布 p(x_{t+1} | x_{≤t})"]
     end
 ```
 
 ---
 
-## 核心设计指标对比（15B DMLC vs 671B–2.8T 稀疏 MoE）
+## 核心设计指标对比与证据边界（DMLC-15B vs 671B–2.8T 稀疏 MoE）
 
-| 维度 | 671B 稀疏 MoE (37B 激活) | 2.0T 稀疏 MoE (110B 激活) | **DMLC-15B + 64M 外部槽位** | 结构性收益来源 |
-| :--- | :--- | :--- | :--- | :--- |
-| **常驻 HBM 模型权重 (FP8/BF16)** | ~671 GB (FP8) | ~2,000 GB (FP8) | **16.5 GB (FP8) / 31 GB (BF16)** | 百科知识从稠密/专家 FFN 卸载至 DDR5 DRAM / NVMe |
-| **外部知识库容量** | 0（混杂于专家 FFN） | 0（混杂于专家 FFN） | **6.71×10⁷ 槽位 (~68.7 GB INT8 DRAM)** | $O(\sqrt{N})$ Product-Key 检索 + PCIe/CXL 异步预取 |
-| **推理节点最低配置** | 8×H800/H100 (80GB) | 32×H100 / 16×B200 | **单卡 24GB–48GB GPU + 128GB 主机内存** | 消除跨节点 EP All-to-All 通信墙 |
-| **等效逻辑计算深度** | 固定 61 层（需靠明文 CoT 展平深度） | 固定 96–128 层 | **物理 8 层 × 循环 1–30 步（等效 8–240 层）** | 连续高维潜空间迭代，免除每步词表 Softmax 信息截断 |
-| **主干序列时间步压缩比** | 1.0×（逐 Token 等算力） | 1.0×（逐 Token 等算力） | **5.0×–10.0×（熵尖峰自适应分块）** | 可预测跨度合并为单一概念步，高熵分叉点精细切分 |
-| **32K 上下文全局 KV-Cache** | ~4.5–18 GB (MLA/GQA) | ~16–48 GB | **~0.35 GB 全局概念 KV + 固定 256-token 局部环存** | 全局注意力仅作用于概念块序列 $C \approx T/\rho$ |
+> **证据等级标注约定**：本仓库区分三类指标——
+> - **`[原型实测 | Prototype Verified]`**：已在本仓库 PyTorch 原型及 `pytest` 回归套件中直接通过数值或 `meta` 设备精确复核；
+> - **`[理论推算 | Analytical Estimate]`**：由精确参数账本、FLOPs 计数公式及硬件规格在明确假设下推导得出（尚未在大规模 GPU 集群上端到端实测）；
+> - **`[设计目标 | Design Target]`**：面向生产级预训练与系统实现的可证伪工程目标，需按各章给定的实验协议独立验证。
+
+| 维度 | 671B 稀疏 MoE (37B 激活) | 2.0T 稀疏 MoE (110B 激活) | **DMLC-15B + 67.1M 外部槽位** | 证据等级 | 结构性收益来源与前提条件 |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **稠密算子参数量 (`meta` 精确复核)** | 671 B 总参 / 37 B 激活 | 2,000 B 总参 / 110 B 激活 | **15.01B** (`15,011,934,212`)；紧凑版 **3.40B** (`2.40B` 循环核) | `[原型实测]` | `BeyondMoEModel(cfg).parameter_breakdown()` 在 `meta` 设备精确复算（见第 0、4 章） |
+| **常驻 HBM 模型权重 (FP8 / BF16)** | ~671 GB (FP8) | ~2,000 GB (FP8) | **15.01 GB (FP8) / 30.02 GB (BF16)**（不含热槽缓存） | `[理论推算]` | 百科值表从 FFN 剥离并通过 `_apply` 钉死在主机 CPU 内存 |
+| **外部知识库容量（推理 / 训练）** | 0（混杂于专家 FFN） | 0（混杂于专家 FFN） | **6.71×10⁷ 槽位**：推理 INT8 **68.85 GB**；训练 BF16 主表 **137.44 GB** + 行稀疏梯度 | `[原型实测]` / `[理论推算]` | $8192^2 \times 1024$ 槽位；`mem_sparse=True` 仅对命中行分配 COO 稀疏梯度 |
+| **推理节点最低配置** | 8×H800/H100 (80GB) | 32×H100 / 16×B200 | **单卡 24GB–48GB GPU + 128GB/256GB 主机内存** | `[设计目标]` | 单卡容纳稠密核权重与概念 KV，消除跨节点 EP All-to-All 通信 |
+| **等效逻辑计算深度** | 固定 61 层 | 固定 96–128 层 | **物理 16 层 × 循环 1–30 步（等效 16–480 层；紧凑版 8×30=240 层）** | `[原型实测]` | 支持第 1 步即停机早退；停机后潜状态跨步严格冻结，全序列与增量解码零偏差 |
+| **主干序列时间步压缩比** | 1.0×（逐 Token 等算力） | 1.0×（逐 Token 等算力） | **5.0×–10.0×**（STE 硬边界耦合目标控制） | `[设计目标]` / `[原型实测]` | 损失直接约束硬边界发射率 `b_ste`，分别统计闭合块均长与末尾未闭合余量 |
+| **日常单 Token 等效算力** | ~74 GFLOPs/token | ~220 GFLOPs/token | **9.71–13.13 GFLOPs/token**（前提：8× 压缩、平均 3 轮活跃循环、增量执行） | `[理论推算]` | 局部栈 1.29B–1.5B 逐 Token 执行 + 循环层组 9.44B–13.5B 按活跃概念摊销 |
+| **32K 上下文全局 KV-Cache (BF16)** | ~2.2–10 GB (MLA/GQA) | ~16.4 GB (GQA-8) | **~0.75 GB 概念 KV (16L)** 或 **~0.33 GB (8L)** + **固定 256-token 局部环存** | `[理论推算]` | 全局注意力仅作用于已闭合概念序列 $C \approx T/8$；局部解码采用 $O(W)$ 环形缓存 |
 
 ---
 
 ## 技术设计专著目录（`docs/`）
 
-完整的数学推导、张量维度契约、梯度路由证明与硬件 Roofline 定量建模按章节组织于 [`docs/`](docs/) 目录：
+完整的数学推导、张量维度契约、信息论假设边界与硬件 Roofline 定量核算按章节组织于 [`docs/`](docs/) 目录：
 
-1. **[`docs/00-architecture-overview.md`](docs/00-architecture-overview.md)** — 问题定义与全局架构契约：剖析万亿 MoE 的四重物理效率缺陷，定义 DMLC 全链路张量形状、因果对齐不变量与联合训练目标函数。
-2. **[`docs/01-pillar-a-decoupled-memory.md`](docs/01-pillar-a-decoupled-memory.md)** — 支柱 A：静态知识与推理核心的彻底解耦。涵盖 3B–15B 纯算子核心边界、Product-Key 千万槽位 $O(\sqrt{N})$ 可微检索、DRAM/NVMe 三级存储异步预取流水线，以及**反事实实体/事实置换预训练（Counterfactual Permutation）**迫使稠密权重放弃死记硬背的信息论证明。
-3. **[`docs/02-pillar-b-recurrent-latent-reasoning.md`](docs/02-pillar-b-recurrent-latent-reasoning.md)** — 支柱 B：权重共享循环深度与连续潜空间推理。推导步条件化 AdaLN-Zero 循环核、几何风险率（Geometric Hazard）自适应停机门、连续潜空间叠加态相对于离散 CoT 瓶颈（$\log_2|V|$ 比特截断）的信道容量优势，以及渐进式 CoT-to-Latent 课程蒸馏与带单步算力惩罚的强化学习方程。
-4. **[`docs/03-pillar-c-dynamic-concept-chunking.md`](docs/03-pillar-c-dynamic-concept-chunking.md)** — 支柱 C：熵引导动态概念分块与潜世界状态预测。严格证明基于预测熵/惊奇度的零未来泄漏因果分块定理，推导概念流形上的 JEPA 目标对齐与条件流匹配（Conditional Flow Matching）速度场回归，以及保障代码、数学公式精确无损的滑窗符号残差跳连解码器。
-5. **[`docs/04-pillar-d-stability-roofline-roadmap.md`](docs/04-pillar-d-stability-roofline-roadmap.md)** — 支柱 D：训练稳定性、防坍缩机制、硬件 Roofline 分析与分阶段消融路线图。解决离散检索+可变循环+动态边界下的信用分配与梯度爆炸，给出 VICReg + EMA + 变分瓶颈联合防坍缩方案，提供与 671B–2.8T MoE 的逐项算力/带宽/能耗定量核算表，以及从 1B 验证到 15B+64M 槽位全尺寸落地的四阶段可证伪实验路线图。
+1. **[`docs/00-architecture-overview.md`](docs/00-architecture-overview.md)** — 问题定义、双档生产参考配置（`DMLC-15B` 与 `DMLC-3.4B` 的 `meta` 设备精确参数账本）、严格因果对齐不变量与联合优化目标。
+2. **[`docs/01-pillar-a-decoupled-memory.md`](docs/01-pillar-a-decoupled-memory.md)** — 支柱 A：静态知识与推理核心解耦。涵盖精确 Top-$k$ 完备性条件（$k_0 \ge \min(k, M)$）、主机内存推理/训练分项预算与行稀疏梯度、反事实置换命题的精确统计假设与逻辑边界、独立实体槽位注册表与子键分解寻址监督、Top-1 改答翻转边际损失，以及四指标可证伪评测协议。
+3. **[`docs/02-pillar-b-recurrent-latent-reasoning.md`](docs/02-pillar-b-recurrent-latent-reasoning.md)** — 支柱 B：权重共享循环深度与连续潜空间推理。涵盖步条件化 AdaLN-Zero 循环核、支持单步（$k=1$）早退的几何风险率停机门、**停机后隐状态跨循环严格冻结定理**（保证全序列训练、批早退与逐概念增量缓存推理精确等价）、活跃概念稀疏打包记忆查询，以及两阶段潜推理课程与算力感知 RL。
+4. **[`docs/03-pillar-c-dynamic-concept-chunking.md`](docs/03-pillar-c-dynamic-concept-chunking.md)** — 支柱 C：熵引导动态概念分块与符号残差跳连。涵盖零未来泄漏因果分块证明、**STE 硬边界直通耦合压缩率正则**、解耦闭合块均长与尾部余量的诚实压缩口径、**$O(B \cdot T \cdot d)$ 分段归约概念池化**（零 $B \times C \times T$ 稠密矩阵分配），以及 **$O(T \cdot W)$ 分块滑窗因果注意力**与 $O(W)$ 增量步进解码缓存。
+5. **[`docs/04-pillar-d-stability-roofline-roadmap.md`](docs/04-pillar-d-stability-roofline-roadmap.md)** — 支柱 D：训练稳定性、严格有效掩码防污染护栏、片上缓存与 HBM 带宽物理边界核算、逐项标注证据等级的 Roofline 对比表，以及四阶段可证伪消融路线图。
 
 ---
 
@@ -70,24 +77,24 @@ flowchart TB
 
 本仓库在 [`src/dmlc/`](src/dmlc/) 下提供了纯 PyTorch、模块化、零外部重依赖且端到端可微的参考实现：
 
-- [`src/dmlc/memory.py`](src/dmlc/memory.py)：`ProductKeyExternalMemory` —— 实现双子空间笛卡尔积 $O(\sqrt{N})$ 检索、Top-$k$ 稀疏可微聚合、以及无需重训练稠密权重的动态事实槽位热替换（Hot-Swap / Dynamic Slot Override）接口。
-- [`src/dmlc/recurrent_core.py`](src/dmlc/recurrent_core.py)：`LoopedReasoningCore` —— 实现输入锚定（Input-Injected）共享权重 Transformer 循环层、步条件化 AdaLN-Zero 调制、几何生存率自适应停机门（Ponder Gate）与推理期阈值早退机制。
-- [`src/dmlc/concept_chunker.py`](src/dmlc/concept_chunker.py)：`EntropyDynamicChunker`、`LatentWorldPredictor` 与 `SymbolicResidualDecoder` —— 实现零因果泄漏的动态概念分块、JEPA + 条件流匹配潜状态预测，以及带局部滑窗因果注意力的细粒度符号残差解码器。
-- [`src/dmlc/losses.py`](src/dmlc/losses.py)：`CounterfactualFactPerturber`、`VICRegLoss`、`PonderKLRegularizer` 与 `DMLCCompositeLoss` —— 实现反事实实体置换一致性训练辅助器与防表征坍缩联合损失。
-- [`src/dmlc/model.py`](src/dmlc/model.py)：`BeyondMoEModel` —— 端到端整合四大支柱、EMA 动量目标网络更新与推理诊断指标输出。
-- [`tests/test_architecture.py`](tests/test_architecture.py)：完整的单元测试与端到端反向传播梯度流验证套件（含动态记忆热插拔测试、自适应思考步数测试、严格零未来泄漏因果性断言、VICReg 坍缩敏感性测试及全参数梯度非零有限性检查）。
+- [`src/dmlc/memory.py`](src/dmlc/memory.py)：`ProductKeyExternalMemory` 与 `EntitySlotRegistry` —— 实现 $O(\sqrt{N})$ 双子空间精确 Top-$k$ 检索（强制校验 `top_k0 >= min(top_k, sub_codebook_size)`）、重写 `_apply` 保障 `offload_values_to_cpu=True` 时主机内存值表跨 `model.to(device)` 常驻 CPU、支持 `sparse=True` 行稀疏梯度与 `step_sparse_value_bank` 原地稀疏更新、独立实体到槽位确定性映射、子键分解寻址交叉熵监督，以及零梯度事实热替换 `hot_swap_slots`。
+- [`src/dmlc/recurrent_core.py`](src/dmlc/recurrent_core.py)：`LoopedReasoningCore` —— 实现输入锚定共享权重循环层、支持第 1 步早退的几何生存率停机门、已停机位置跨后续循环步与 `out_norm` 严格状态冻结、仅打包未停机活跃位置查询外部记忆、逐概念增量推理 `forward_incremental`，以及 `expected_steps` / `executed_steps` / `active_concept_steps` / `memory_query_count` 分离统计。
+- [`src/dmlc/concept_chunker.py`](src/dmlc/concept_chunker.py)：`EntropyDynamicChunker`、`ConceptSpanPooler`、`LatentWorldPredictor` 与 `SymbolicResidualDecoder` —— 实现零因果泄漏动态熵分块、STE 硬边界发射率暴露、$O(B \cdot T \cdot d)$ `scatter_reduce_` 分段注意力池化、$O(T \cdot W)$ 分块局部滑窗 SDPA 注意力与 `forward_step` 环形缓存解码，以及闭合块均长 / 尾部余量 / 主干等效压缩比完整分解统计。
+- [`src/dmlc/losses.py`](src/dmlc/losses.py)：`DMLCCompositeLoss`（默认参数与 `BeyondMoEConfig` 严格对齐并提供 `from_config`）、`CounterfactualFactPerturber`（异属性样本配对与同属性跳过、$O(\sqrt{N})$ 子键寻址监督、防非目标概率洗牌欺骗的 Top-1 目标翻转边际 + 对数几率偏移损失）、以及全部带严格有效概念掩码零填充污染保护的 `VICRegLoss`、`PonderKLRegularizer` 与 `ConditionalFlowMatchingLoss`。
+- [`src/dmlc/model.py`](src/dmlc/model.py)：`BeyondMoEModel` 与 `BeyondMoEConfig` —— 端到端整合四大支柱、`dense_parameters()` 稠密/稀疏优化器参数分离、EMA 目标网络更新与 CLI 自检入口（`python3 -m dmlc`）。
+- [`tests/test_architecture.py`](tests/test_architecture.py)：完整的单元与集成回归测试套件（覆盖全部架构不变量、边界退化输入、反事实未命中寻址与冻结主干端到端事实热替换翻转验证、早退状态冻结零偏差断言、滑窗分块因果等价性、`meta` 设备 15B/3.4B 参数账本复核及全参数有限梯度验证）。
 
 ---
 
 ## 快速运行与验证
 
-环境要求：Python ≥ 3.9，PyTorch ≥ 2.0，`pytest`（可选，用于运行测试套件）。
+环境要求：Python ≥ 3.9，PyTorch ≥ 2.0，`pytest`（用于运行回归测试套件）。
 
 ```bash
-# 1. 运行完整单元测试与端到端前向/反向梯度流验证
-PYTHONPATH=src python3 -m pytest -v
+# 1. 运行完整单元与回归测试套件
+PYTHONPATH=src python3 -m pytest -v -p no:cacheprovider
 
-# 2. 运行端到端原型演示脚本（打印压缩比、自适应循环步数、外部记忆热替换效应与各分项损失梯度范数）
+# 2. 运行端到端原型自检演示（输出分解压缩比、活跃概念步与记忆查询计数、未命中寻址率及梯度范数）
 PYTHONPATH=src python3 -m dmlc
 ```
 

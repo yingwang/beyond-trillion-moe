@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -86,7 +86,10 @@ class ConceptSpanPooler(nn.Module):
         b_hard: torch.Tensor,
         b_st: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pool completed spans strictly from tokens within each closed chunk.
+        """Pool completed spans strictly from tokens within each closed chunk in O(B * T * d).
+
+        Uses segment-ID scatter reductions instead of dense [B, C_max, T] masks so peak
+        memory scales linearly with sequence length T.
 
         Args:
             u: [B, T, d_local] causal local features.
@@ -104,43 +107,68 @@ class ConceptSpanPooler(nn.Module):
         if b_st is None:
             b_st = b_hard
 
-        chunk_counts = b_hard.long().sum(dim=1)  # [B]
-        c_max = int(chunk_counts.max().item())
+        b_bool = b_hard > 0.5
+        chunk_counts = b_bool.long().sum(dim=1)  # [B]
+        c_max = int(chunk_counts.max().item()) if (bsz > 0 and seq_t > 0) else 0
 
-        if c_max == 0:
+        if seq_t == 0 or c_max == 0:
             empty_z = torch.zeros(bsz, 1, self.d_model, device=device, dtype=dtype)
             empty_mask = torch.zeros(bsz, 1, device=device, dtype=torch.bool)
             return empty_z, empty_mask, chunk_counts
 
-        # Token t belongs to 0-indexed chunk_id = cumsum(b_hard) - b_hard
-        completed_upto_t = torch.cumsum(b_hard.long(), dim=1)  # [B, T]
-        tok_chunk_id = completed_upto_t - b_hard.long()  # [B, T]
+        # Token t belongs to 0-indexed chunk_id = cumsum(b_hard) - b_hard.
+        # Unclosed trailing tokens have tok_chunk_id == chunk_counts[b], routed to sink c_max.
+        b_long = b_bool.long()
+        tok_chunk_id = torch.cumsum(b_long, dim=1) - b_long  # [B, T]
+        tok_in_closed = tok_chunk_id < chunk_counts.unsqueeze(1)  # [B, T]
+        sink_id = torch.full_like(tok_chunk_id, c_max)
+        safe_chunk_id = torch.where(tok_in_closed, tok_chunk_id, sink_id)  # [B, T] in 0..c_max
 
-        c_range = torch.arange(c_max, device=device)
-        valid_mask = c_range.unsqueeze(0) < chunk_counts.unsqueeze(1)  # [B, C_max]
+        # Numerically stable O(B * T) segment softmax over closed chunks
+        raw_scores = self.pool_score(u).squeeze(-1)  # [B, T]
+        with torch.no_grad():
+            seg_max = torch.full((bsz, c_max + 1), float("-inf"), device=device, dtype=dtype)
+            masked_det = torch.where(
+                tok_in_closed,
+                raw_scores.detach(),
+                torch.full_like(raw_scores, float("-inf")),
+            )
+            seg_max.scatter_reduce_(
+                1, safe_chunk_id, masked_det, reduce="amax", include_self=True
+            )
+            seg_max = torch.where(torch.isfinite(seg_max), seg_max, torch.zeros_like(seg_max))
 
-        # [B, C_max, T]: True iff token t is inside closed chunk c
-        in_chunk = (
-            tok_chunk_id.unsqueeze(1) == c_range.view(1, c_max, 1)
-        ) & valid_mask.unsqueeze(-1)
-        is_end_tok = in_chunk & (b_hard.unsqueeze(1) > 0.5)  # [B, C_max, T]
+        tok_max = torch.gather(seg_max, 1, safe_chunk_id)  # [B, T]
+        exp_scores = torch.exp(raw_scores - tok_max) * tok_in_closed.to(dtype)  # [B, T]
+        seg_sum = torch.zeros(bsz, c_max + 1, device=device, dtype=dtype).scatter_add(
+            1, safe_chunk_id, exp_scores
+        )
+        tok_denom = torch.gather(seg_sum, 1, safe_chunk_id).clamp_min(1e-12)
+        tok_weights = exp_scores / tok_denom  # [B, T], exact 0.0 outside closed chunks
 
-        # Safe softmax mask: for padded rows (~valid_mask), unmask index 0 to prevent NaN,
-        # then zero out the entire padded concept vector afterwards.
-        t_zero = torch.zeros(1, 1, seq_t, device=device, dtype=torch.bool)
-        t_zero[:, :, 0] = True
-        safe_in_chunk = torch.where(valid_mask.unsqueeze(-1), in_chunk, t_zero)
+        idx_d = safe_chunk_id.unsqueeze(-1).expand(-1, -1, self.d_local)
+        weighted_u = u * tok_weights.unsqueeze(-1)
+        pooled_local = torch.zeros(
+            bsz, c_max + 1, self.d_local, device=device, dtype=dtype
+        ).scatter_add(1, idx_d, weighted_u)[:, :c_max, :]
 
-        raw_scores = self.pool_score(u).squeeze(-1).unsqueeze(1).expand(-1, c_max, -1)
-        masked_scores = raw_scores.masked_fill(~safe_in_chunk, float("-inf"))
-        attn_weights = F.softmax(masked_scores, dim=-1)  # exact 0.0 outside [s_c, e_c]
-
-        pooled_local = torch.einsum("bct,btd->bcd", attn_weights, u)
-        end_local = torch.einsum("bct,btd->bcd", is_end_tok.to(dtype), u)
+        is_closed_end = b_bool & tok_in_closed
+        end_u = u * is_closed_end.to(dtype).unsqueeze(-1)
+        end_local = torch.zeros(
+            bsz, c_max + 1, self.d_local, device=device, dtype=dtype
+        ).scatter_add(1, idx_d, end_u)[:, :c_max, :]
 
         # Straight-through boundary multiplier: forward value is 1.0 on valid chunks,
         # backward passes gradient directly to boundary probability pi_{e_c}.
-        st_mult = (is_end_tok.to(dtype) * b_st.unsqueeze(1)).sum(dim=-1, keepdim=True)
+        end_st = b_st * is_closed_end.to(dtype)
+        st_mult = (
+            torch.zeros(bsz, c_max + 1, device=device, dtype=dtype)
+            .scatter_add(1, safe_chunk_id, end_st)[:, :c_max]
+            .unsqueeze(-1)
+        )
+
+        c_range = torch.arange(c_max, device=device)
+        valid_mask = c_range.unsqueeze(0) < chunk_counts.unsqueeze(1)  # [B, C_max]
 
         concepts = self.norm(st_mult * self.up_proj(pooled_local) + self.end_proj(end_local))
         concepts = concepts * valid_mask.to(dtype).unsqueeze(-1)
@@ -153,11 +181,19 @@ class ChunkingOutput:
 
     concepts: torch.Tensor  # [B, C_max, d_model]
     valid_mask: torch.Tensor  # [B, C_max]
-    chunk_counts: torch.Tensor  # [B]
+    chunk_counts: torch.Tensor  # [B] closed chunk counts per sequence
     b_hard: torch.Tensor  # [B, T] binary closure boundaries
     boundary_probs: torch.Tensor  # [B, T] continuous boundary probabilities pi_t
     local_logits: torch.Tensor  # [B, T, vocab_size] lightweight local surprisal head logits
-    compression_ratio: float  # T / max(mean_chunks, 1)
+    compression_ratio: float  # Closed-chunk compression ratio (never inflated by unclosed tail)
+    b_ste: Optional[torch.Tensor] = None  # [B, T] straight-through boundary indicator
+    closed_token_counts: Optional[torch.Tensor] = None  # [B] tokens inside closed chunks
+    closed_chunk_mean_len: float = 0.0  # Exact mean token length of closed chunks (0.0 if none)
+    tail_len: Optional[torch.Tensor] = None  # [B] unclosed trailing token count per sequence
+    mean_tail_len: float = 0.0  # Batch mean unclosed trailing token count
+    backbone_positions: Optional[torch.Tensor] = None  # [B] valid concept positions run by core
+    total_backbone_positions: int = 0  # Total valid concept positions across batch
+    effective_compression_ratio: float = 0.0  # Total tokens / (closed chunks + open tail spans)
 
 
 class EntropyDynamicChunker(nn.Module):
@@ -260,14 +296,35 @@ class EntropyDynamicChunker(nn.Module):
             pi_list.append(pi_t)
             b_hard_list.append(b_t)
 
-        boundary_probs = torch.stack(pi_list, dim=1)  # [B, T]
-        b_hard = torch.stack(b_hard_list, dim=1)  # [B, T]
+        if seq_t == 0:
+            boundary_probs = torch.zeros(bsz, 0, device=device, dtype=dtype)
+            b_hard = torch.zeros(bsz, 0, device=device, dtype=dtype)
+        else:
+            boundary_probs = torch.stack(pi_list, dim=1)  # [B, T]
+            b_hard = torch.stack(b_hard_list, dim=1)  # [B, T]
         b_st = b_hard + boundary_probs - boundary_probs.detach()
 
         concepts, valid_mask, chunk_counts = self.pooler(u, b_hard=b_hard, b_st=b_st)
 
-        mean_chunks = max(float(chunk_counts.float().mean().item()), 1.0)
-        comp_ratio = float(seq_t) / mean_chunks
+        tail_len = cur_span_len  # [B] exact trailing unclosed tokens after final boundary
+        closed_token_counts = seq_t - tail_len  # [B] tokens covered by closed chunks
+        total_closed_chunks = int(chunk_counts.sum().item())
+        total_closed_tokens = int(closed_token_counts.sum().item())
+
+        if total_closed_chunks > 0:
+            closed_chunk_mean_len = float(total_closed_tokens) / float(total_closed_chunks)
+        else:
+            closed_chunk_mean_len = 0.0
+
+        mean_tail_len = float(tail_len.float().mean().item()) if bsz > 0 else 0.0
+        active_macro_spans = chunk_counts + (tail_len > 0).long()
+        total_macro_spans = int(active_macro_spans.sum().item())
+        if seq_t > 0 and total_macro_spans > 0:
+            effective_comp = float(bsz * seq_t) / float(total_macro_spans)
+        else:
+            effective_comp = 0.0
+
+        comp_ratio = closed_chunk_mean_len if total_closed_chunks > 0 else effective_comp
 
         return ChunkingOutput(
             concepts=concepts,
@@ -277,6 +334,14 @@ class EntropyDynamicChunker(nn.Module):
             boundary_probs=boundary_probs,
             local_logits=local_logits,
             compression_ratio=comp_ratio,
+            b_ste=b_st,
+            closed_token_counts=closed_token_counts,
+            closed_chunk_mean_len=closed_chunk_mean_len,
+            tail_len=tail_len,
+            mean_tail_len=mean_tail_len,
+            backbone_positions=chunk_counts,
+            total_backbone_positions=total_closed_chunks,
+            effective_compression_ratio=effective_comp,
         )
 
 
@@ -356,7 +421,11 @@ class LatentWorldPredictor(nn.Module):
 
 
 class WindowedSymbolicAttentionLayer(nn.Module):
-    """Sliding-window causal decoder layer reading the symbolic residual skip pathway."""
+    """Sliding-window causal decoder layer reading the symbolic residual skip pathway.
+
+    Uses O(T * W) block-local sliding-window attention without ever allocating T x T
+    index-difference or boolean mask matrices, and supports O(W) ring-cached incremental steps.
+    """
 
     def __init__(
         self, d_local: int, num_heads: int = 4, window_size: int = 32
@@ -364,6 +433,8 @@ class WindowedSymbolicAttentionLayer(nn.Module):
         super().__init__()
         if d_local % num_heads != 0:
             raise ValueError("d_local must be divisible by num_heads")
+        if window_size < 1:
+            raise ValueError("window_size must be >= 1")
         self.d_local = d_local
         self.num_heads = num_heads
         self.head_dim = d_local // num_heads
@@ -379,9 +450,56 @@ class WindowedSymbolicAttentionLayer(nn.Module):
         self.ffn_norm = RMSNorm(d_local)
         self.ffn = SwiGLUFFN(d_local, ffn_mult=2.0)
 
+    def _block_sliding_window_sdpa(
+        self, q: torch.Tensor, k: torch.Tensor, val: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute exact sliding-window causal attention (0 <= t - tau < W) in O(T * W)."""
+        bsz, n_heads, seq_t, head_dim = q.shape
+        w = self.window_size
+        if seq_t == 0:
+            return q.clone()
+        if seq_t <= w:
+            return F.scaled_dot_product_attention(q, k, val, is_causal=True)
+
+        # Block 0 (positions 0..W-1): pure causal within width W
+        attn_0 = F.scaled_dot_product_attention(
+            q[:, :, :w, :], k[:, :, :w, :], val[:, :, :w, :], is_causal=True
+        )
+
+        # Blocks 1..N_blk-1: pad T up to N_blk * W; each W-token query block attends
+        # only to [prev_block, curr_block] of width 2W using a single [W, 2W] mask.
+        n_blk = (seq_t + w - 1) // w
+        pad_len = n_blk * w - seq_t
+        if pad_len > 0:
+            q_pad = F.pad(q, (0, 0, 0, pad_len))
+            k_pad = F.pad(k, (0, 0, 0, pad_len))
+            v_pad = F.pad(val, (0, 0, 0, pad_len))
+        else:
+            q_pad, k_pad, v_pad = q, k, val
+
+        q_blks = q_pad.view(bsz, n_heads, n_blk, w, head_dim)[:, :, 1:, :, :]
+        k_blks = k_pad.view(bsz, n_heads, n_blk, w, head_dim)
+        v_blks = v_pad.view(bsz, n_heads, n_blk, w, head_dim)
+
+        k_win = torch.cat([k_blks[:, :, :-1, :, :], k_blks[:, :, 1:, :, :]], dim=3)
+        v_win = torch.cat([v_blks[:, :, :-1, :, :], v_blks[:, :, 1:, :, :]], dim=3)
+
+        q_pos = torch.arange(w, device=q.device).unsqueeze(1)  # [W, 1]
+        k_pos = torch.arange(2 * w, device=q.device).unsqueeze(0)  # [1, 2W]
+        rel = w + q_pos - k_pos  # t - tau for block m >= 1
+        local_band_mask = (rel >= 0) & (rel < w)  # [W, 2W], O(W^2) tiny constant mask
+
+        attn_rest = F.scaled_dot_product_attention(
+            q_blks, k_win, v_win, attn_mask=local_band_mask
+        )
+        attn_rest_flat = attn_rest.reshape(bsz, n_heads, (n_blk - 1) * w, head_dim)
+        attn_full = torch.cat([attn_0, attn_rest_flat], dim=2)
+        return attn_full[:, :, :seq_t, :]
+
     def forward(self, v: torch.Tensor, u_skip: torch.Tensor) -> torch.Tensor:
         bsz, seq_t, _ = v.shape
-        device = v.device
+        if seq_t == 0:
+            return v
 
         q = (
             self.q_proj(self.q_norm(v))
@@ -394,18 +512,53 @@ class WindowedSymbolicAttentionLayer(nn.Module):
         k = k.transpose(1, 2)
         val = val.transpose(1, 2)
 
-        # Banded causal mask: True iff 0 <= t - tau < window_size (never attends to tau > t)
-        idx = torch.arange(seq_t, device=device)
-        diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # [T, T]
-        band_causal_mask = (diff >= 0) & (diff < self.window_size)
-
-        attn = F.scaled_dot_product_attention(
-            q, k, val, attn_mask=band_causal_mask
-        )
+        attn = self._block_sliding_window_sdpa(q, k, val)
         attn = attn.transpose(1, 2).contiguous().view(bsz, seq_t, self.d_local)
         v = v + self.o_proj(attn)
         v = v + self.ffn(self.ffn_norm(v))
         return v
+
+    def forward_step(
+        self,
+        v_step: torch.Tensor,
+        u_step: torch.Tensor,
+        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Incremental single-token causal decode step with bounded O(W) KV cache."""
+        bsz, step_t, _ = v_step.shape
+        if step_t != 1:
+            raise ValueError("forward_step expects single-token [B, 1, d_local] inputs")
+
+        q = (
+            self.q_proj(self.q_norm(v_step))
+            .view(bsz, 1, self.num_heads, self.head_dim)
+            .transpose(1, 2)
+        )
+        kv_in = self.kv_norm(torch.cat([v_step, u_step], dim=-1))
+        kv = self.kv_proj(kv_in).view(bsz, 1, 2, self.num_heads, self.head_dim)
+        k_new, val_new = kv.unbind(dim=2)
+        k_new = k_new.transpose(1, 2)
+        val_new = val_new.transpose(1, 2)
+
+        keep_prev = self.window_size - 1
+        if kv_cache is not None and keep_prev > 0:
+            k_prev, val_prev = kv_cache
+            k_cat = torch.cat([k_prev[:, :, -keep_prev:, :], k_new], dim=2)
+            val_cat = torch.cat([val_prev[:, :, -keep_prev:, :], val_new], dim=2)
+        else:
+            k_cat, val_cat = k_new, val_new
+
+        attn = F.scaled_dot_product_attention(q, k_cat, val_cat)
+        attn = attn.transpose(1, 2).contiguous().view(bsz, 1, self.d_local)
+        out = v_step + self.o_proj(attn)
+        out = out + self.ffn(self.ffn_norm(out))
+
+        next_cache = (
+            (k_cat[:, :, -keep_prev:, :], val_cat[:, :, -keep_prev:, :])
+            if keep_prev > 0
+            else (k_cat[:, :, :0, :], val_cat[:, :, :0, :])
+        )
+        return out, next_cache
 
 
 class SymbolicResidualDecoder(nn.Module):
@@ -477,3 +630,22 @@ class SymbolicResidualDecoder(nn.Module):
 
         logits = self.vocab_head(self.final_norm(v))
         return logits, z_up
+
+    def forward_step(
+        self,
+        u_step: torch.Tensor,
+        macro_z_step: torch.Tensor,
+        kv_caches: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+    ) -> Tuple[torch.Tensor, List[Tuple[torch.Tensor, torch.Tensor]]]:
+        """Single-token incremental decode step with bounded O(L_dec * W) KV cache."""
+        gamma, beta, delta = self.film_proj(macro_z_step).chunk(3, dim=-1)
+        v = (1.0 + torch.tanh(gamma)) * self.u_norm(u_step) + beta + delta
+
+        next_caches: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, layer in enumerate(self.layers):
+            layer_cache = kv_caches[idx] if kv_caches is not None else None
+            v, updated_cache = layer.forward_step(v, u_step=u_step, kv_cache=layer_cache)
+            next_caches.append(updated_cache)
+
+        logits = self.vocab_head(self.final_norm(v))
+        return logits, next_caches
