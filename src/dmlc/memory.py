@@ -167,8 +167,11 @@ class ProductKeyExternalMemory(nn.Module):
         augment_override_candidates: bool = True,
     ) -> None:
         super().__init__()
-        if d_query % 2 != 0:
-            raise ValueError(f"d_query must be even, got {d_query}")
+        if d_query < 4 or d_query % 2 != 0:
+            raise ValueError(
+                f"d_query must be an even integer >= 4 so each subspace has d_sub >= 2 "
+                f"for non-degenerate LayerNorm, got {d_query}"
+            )
         if top_k0 <= 0 or top_k <= 0:
             raise ValueError(f"top_k0 ({top_k0}) and top_k ({top_k}) must be positive")
         if top_k0 > sub_codebook_size:

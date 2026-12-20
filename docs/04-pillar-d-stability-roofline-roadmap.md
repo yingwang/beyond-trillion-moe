@@ -13,7 +13,7 @@
 ### 1.2 可变深度循环核的谱稳定与默认配置闭环对齐
 
 1. **AdaLN-Zero 近似零残差门初始化**：循环核所有残差门 $\alpha_{k,l}$ 初始化在小幅值区间，配合每步对活跃位置的输入残差锚定 $g_k \odot W_{\text{inj}} z^{(0)}$，提供 $O(1)$ 长度直通梯度路径。
-2. **配置与复合损失开箱即用对齐及 BF16 自动混合精度累加护栏（`[原型实测]`）**：`DMLCCompositeLoss` 默认超参数（`max_loops=6, prior_mean_steps=2.8, target_compression=5.0`）与 `BeyondMoEConfig` 默认值严格一致，同时支持 `DMLCCompositeLoss(cfg=cfg)` 或 `DMLCCompositeLoss.from_config(cfg)` 自动同步配置，并对 $T \le 1$ 退化短序列做空目标零损失保护，杜绝维度失配异常与 `0/0 = NaN`。此外，`ConceptSpanPooler` 的分段归约（`scatter_reduce_` 最大值、指数与 `scatter_add` 归一化）、`RMSNorm`/`ada_rms_norm`、PKM 子码本寻址以及复合损失/反事实损失均显式在 `torch.float32` 中累加后再回转目标激活精度，确保在 `torch.autocast(..., dtype=torch.bfloat16)`（含存在未闭合尾部跨度的序列）下前向与反向梯度有限且无类型冲突。
+2. **配置与复合损失开箱即用对齐、AMP 无梯度缓存隔离及分布式并行护栏（`[原型实测]`）**：`DMLCCompositeLoss` 默认超参数（`max_loops=6, prior_mean_steps=2.8, target_compression=5.0`）与 `BeyondMoEConfig` 默认值严格一致，支持 `DMLCCompositeLoss.from_config(cfg)` 并对 $T \le 1$ 短序列做零损失保护。`ConceptSpanPooler` 分段归约、`RMSNorm`/`ada_rms_norm`、PKM 子码本寻址及各损失项均在 `torch.float32` 中累加；同时所有无梯度评测入口（`evaluate_pre_answer_hit_rate`、`CounterfactualFactPerturber` 内部的自然命中评测、`forward_incremental` 与 `sample_next_concept_ode`）均在禁用 `autocast` 权重缓存（`cache_enabled=False`）的隔离上下文中执行，杜绝同一 AMP 范围内先跑无梯度评测导致后续训练步复用无梯度缓存权重而静默断梯。针对并行封装，`losses.py` 对模型返回的 `pre_answer_concept_mask` 与 `applied_allow_early_exit` 做语义级因果校验（拒绝静默吞掉关键字的 `**kwargs` 包装器）；`DMLCDataParallelAdapter` + `aggregate_parallel_outputs` 将多副本变长概念张量补齐至确定性上界并输出纯 `[B, ...]` 分子分母张量以兼容 `scatter_gather.gather`；`DMLCJointDDPModule` 将主干复合损失（含 `world_predictor`）与反事实损失整合进单一 DDP 受管 `forward`，在 `find_unused_parameters=False` 与 `True`（含单进程同属性批次）下均保障双进程梯度精确同步。
 
 ### 1.3 动态分块冷启动预热与 STE 硬边界梯度通路
 
@@ -67,13 +67,13 @@ $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - 
 2. **前提二**：活跃概念平均循环步数稳定在 $\bar{\kappa} = 3.0$ 轮；
 3. **前提三**：推理引擎执行**真 `(K, V)` 逐概念增量缓存解码**（`LoopedReasoningCore.forward_incremental` 按 `(loop_k, layer_l)` 缓存已投影 `(K, V)`，每个新概念步仅投影单位置 `q_len = 1`，绝不重投影历史前缀；配合 `SymbolicResidualDecoder.forward_step` 环形局部缓存），且**固定权重推理期按循环步索引 $k \in \{0, \dots, K_{\max}-1\}$ 一次性预计算并跨概念/跨请求缓存复用 `step_mlp` 步调制向量表**（`_get_step_modulations`）。
 
-在此三项前提下，按 $2 \times N_{\text{active\_params}}$ 核算单输出 Token 乘加运算量：
-- **按 `DMLC-15B` 精确活跃算子账本核算**：
-  - Token 级局部编解码栈（`1.29B` 参数，每 Token 执行 1 次）：$\approx 2 \times 1.29\text{B} = \mathbf{2.57\text{ GFLOPs/token}}$；
-  - 概念级循环层组（`layers = 9.44B` 每轮执行，每 $\rho=8$ 个 Token 触发 $\bar{\kappa}=3$ 轮，外加单次确定性预测头 `~0.19B`）：$\frac{3 \times 2 \times 9.44\text{B} + 2 \times 0.19\text{B}}{8} = \mathbf{7.13\text{ GFLOPs/token}}$；
-  - **`step_mlp` 步调制表预计算前提辨析**：`DMLC-15B` 的 `step_mlp` 两层线性矩阵共含 `3,699,376,128`（`3.70B`）权重，仅依赖整数循环步号 $k$ 而与输入 Token/概念内容无关。若未做预计算而在每个概念循环步重复调用，仅该项就会产生 $\frac{3 \times 2 \times 3.70\text{B}}{8} \approx \mathbf{2.77\text{ GFLOPs/token}}$ 冗余开销！`LoopedReasoningCore._get_step_modulations` 在训练期每次前向仅批量计算一次 $K_{\max}$ 步表，在 `eval()` 固定权重推理（含 `forward_incremental` 全程）中将调制表直接缓存复用（实测二次增量调用 `step_mlp` 触发 `0` 次），使跨请求/长序列平摊算力严格满足 **$< 0.001\text{ GFLOPs/token}$**；
-  - PKM 子码本检索与稀疏聚合：$< 0.01\text{ GFLOPs/token}$；
-  - **精确活跃矩阵乘合计为 $\mathbf{9.71\text{ GFLOPs/token}}$**（若按简化上界模型将局部栈计为 $1.5\text{B}$、整个 $13.5\text{B}$ 概念核心均按每轮逐概念矩阵乘计，则上界为 $2\times 1.5 + \frac{3}{8}\times 2 \times 13.5 = \mathbf{13.13\text{ GFLOPs/token}}$；对于 `DMLC-3.4B` 紧凑规格，同前提下仅需 $2\times 0.75 + \frac{3}{8}\times 2 \times 1.54 \approx \mathbf{2.66\text{ GFLOPs/token}}$）。
+在此三项前提下，按活跃线性权重矩阵乘（$1\text{ MAC} = 2\text{ FLOPs}$，即 $2 \times N_{\text{matrix\_weights}}$）核算单输出 Token 算力并明确界定口径边界：
+- **按 `DMLC-15B` 活跃权重矩阵乘账本核算**：
+  - Token 级局部编解码参数上界代理（局部栈共 `1.29B` 参数，含无需逐词执行全矩阵乘的输入词嵌入表；直接按 $2 \times 1.29\text{B}$ 折算给出保守上界代理）：$\approx \mathbf{2.57\text{ GFLOPs/token}}$；
+  - 概念级循环层组与确定性预测头（`layers = 9.44B` 每轮执行，每 $\rho=8$ 个 Token 触发 $\bar{\kappa}=3$ 轮；`world_predictor.det_mlp` 精确含 `226,492,416` $\approx 0.226\text{B}$ 矩阵权重，每概念执行 1 次）：$\frac{3 \times 2 \times 9.44\text{B} + 2 \times 0.226\text{B}}{8} \approx \mathbf{7.14\text{ GFLOPs/token}}$（若 `det_mlp` 按 `0.19B` 近似则为 `7.13`）；
+  - **`step_mlp` 步调制表预计算摊销与 `inference_mode` 回退边界**：`DMLC-15B` 的 `step_mlp` 共含 `3,699,376,128`（`3.70B`）权重，完整预计算全部 $K_{\max}=30$ 轮步表的一次性开销为 $30 \times 2 \times 3.699\text{B} \approx \mathbf{221.96\text{ GFLOPs}}$。若仅在单次孤立 32K Token 请求内摊销，约为 `0.00677 GFLOPs/token`；在常驻 `eval()` 推理服务中跨请求持久复用（累计超过 `221,962` 个 Token，约 7 次 32K 请求）后平摊开销即降至 **$< 0.001\text{ GFLOPs/token}$**（若完全不预计算而每概念步重跑则高达 `2.77 GFLOPs/token`）。**部署注意**：在 `torch.inference_mode()` 内部直接实例化构造的张量缺少 PyTorch 版本计数器，此时 `_get_step_modulations` 为防原地改权重静默失步会安全回退为每次调用重算（若逐概念单步调用且 $\rho=8$，仅该回退就会产生 `27.75 GFLOPs/token`）；因此生产推理应在常规模式下完成模型构造与 `load_state_dict` 后再进入 `eval()` / 无梯度推理以激活跨调用缓存；
+  - **非矩阵权重运算分项（不可与含词嵌入的 `2.57` 局部上界直接重复相加）**：PKM 查询投影、双子码本内积与稀疏读出合计约 **`0.0157 GFLOPs/token`**；32K 上下文末端（$C=4096$）的概念自注意力 $QK^\top$ 与 $AV$ 激活内积在最末位置约 **`0.604 GFLOPs/token`**（沿 $0\dots 32\text{K}$ 全程平均约 `0.302 GFLOPs/token`）；
+  - **活跃算子矩阵乘估算区间为 $\mathbf{9.71\text{--}13.13\text{ GFLOPs/token}}$**（其中 `9.71` 对应上述局部参数代理 + `layers`/预测头矩阵乘口径，`13.13` 对应将局部栈按 `1.5B`、整个 `13.5B` 概念核心均按每轮逐概念矩阵乘计的宽松简化上界；`DMLC-3.4B` 紧凑规格同口径下约为 $\mathbf{2.66\text{ GFLOPs/token}}$）。
 
 #### 32K 上下文概念级与局部滑窗 KV-Cache 精确容量公式（`[理论推算]` + `[原型实测]` 结构验证）
 
@@ -81,14 +81,14 @@ $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - 
 1. **单套完整概念 `(K, V)` 集合容量**（$2 \times L_{\text{core}} \times C \times d \times 2\text{ B}$，对应跨轮共享最终收敛态 K/V 方案，或单轮 K/V 切片大小）：
    - `DMLC-15B`（$L_{\text{core}}=16, d=6144$）：$2 \times 16 \times 4096 \times 6144 \times 2 = 1,610,612,736\text{ B} = \mathbf{1.50\text{ GiB}}$（`1.61 GB`）；
    - `DMLC-3.4B`（$L_{\text{core}}=8, d=4096$）：$2 \times 8 \times 4096 \times 4096 \times 2 = 536,870,912\text{ B} = \mathbf{0.50\text{ GiB}}$（`0.54 GB`）。
-2. **逐 `(loop_k, layer_l)` 独立概念 `(K, V)` 缓存的位置依赖精确公式与预分配分页存储**（当前 `forward_incremental` + `IncrementalLoopKVCache` 为与批处理逐轮因果注意力保持 $< 10^{-6}$ 浮点精确等价所采用的真 K/V 缓存方案）：
-   - **位置依赖缓存长度定律**：设请求中第 $i \in \{1, \dots, C\}$ 个概念实际运行 $N_i$ 轮，则第 $k \in \{1, \dots, K_{\max}\}$ 轮所需维护的因果 K/V 前缀长度由**最晚一个达到第 $k$ 轮的概念位置**决定：
+2. **逐 `(loop_k, layer_l)` 独立概念 `(K, V)` 缓存的位置依赖精确公式与逐轮按需分页存储**（当前 `forward_incremental` + `IncrementalLoopKVCache` 为在非并列阈值区与批处理逐轮因果注意力保持实测 $< 10^{-6}$ 浮点一致所采用的真 K/V 缓存方案）：
+   - **位置依赖缓存长度定律**：设单请求（$B=1$）中第 $i \in \{1, \dots, C\}$ 个概念实际运行 $N_i$ 轮，则第 $k \in \{1, \dots, K_{\max}\}$ 轮所需维护的因果 K/V 前缀长度由**最晚一个达到第 $k$ 轮的概念位置**决定：
      $$L_k = \max\!\big(\{i \in \{1, \dots, C\} \mid N_i \ge k\} \cup \{0\}\big), \qquad \text{Bytes}_{\text{KV}}^{\text{BF16}} = 4 \, L_{\text{core}} \, d \sum_{k=1}^{K_{\max}} L_k$$
-     其中外部记忆实际查询次数与完整 `qkv` 活跃查询位置数严格等于 $\sum_{i=1}^C N_i$（代码字段 `q_projected_positions`），而因后续概念首次进入更深轮次所触发的前序冻结态纯 K/V 补齐位置数为 $\sum_{k=1}^{K_{\max}} L_k - \sum_{i=1}^C N_i$（代码字段 `backfill_kv_positions`；由 `CausalConceptSelfAttention.project_kv` 仅切片投影 $2 d^2$ 的 K/V 权重而跳过无用 Q 分支）。
-   - **均匀/前重分布 vs 极端尾端深轮突发的峰值边界对比**（以 `DMLC-15B`，$C=4096$，$\bar{\kappa}=3.0$ 为例）：
-     - *均匀 3 轮或前重深轮（如首概念跑 30 轮、其余跑 $\le 3$ 轮）*：$\sum_k L_k \approx 3 C = 12,288$，补齐位置数接近 $0$，逐轮 K/V 逻辑容量为 $3 \times 1.50\text{ GiB} = \mathbf{4.50\text{ GiB}}$（紧凑版 `DMLC-3.4B` 为 $\mathbf{1.50\text{ GiB}}$）；
-     - *刻意构造的极端尾端突发上界（如前 27 个跑 2 轮、中间 4068 个跑 3 轮、唯独第 4096 个末尾概念跑满 30 轮，平均仍为 $\bar{\kappa}=3.0$）*：此时对所有 $k=1\dots 30$ 均有 $L_k = 4096 \implies \sum_k L_k = 30 C = 122,880$，逐轮 MHA K/V 逻辑峰值会升至 **$\mathbf{45.00\text{ GiB}}$**（紧凑版 `DMLC-3.4B` 为 **$\mathbf{15.00\text{ GiB}}$**；若采用 GQA-8 则降至 $\mathbf{5.63\text{ GiB}}$），并产生 $27 C = 110,592$ 个冻结补齐位置——得益于 `project_kv` 纯 K/V 投影（$2 \times 2 d^2 L_{\text{core}} \frac{27}{8}$），该极端尾端补齐的平摊附加算力从旧版完整 `qkv` 的 `12.23 GFLOPs/token` 降至 **`8.15 GFLOPs/token`**。
-   - **消除逐步 `torch.cat` 累计前缀重写流量与跨调用持久化**：旧版若在每步用 `torch.cat` 拼接延长 K/V，在 4096 概念 × 16 层 × 3 轮 BF16 解码全程会产生约 `9.00 TiB` 的冗余前缀重写带宽；`IncrementalLoopKVCache` 采用预分配 / 按页倍增缓冲原地写入（`copy_`）并支持作为 `cache` 参数跨多次 `forward_incremental` 流式调用持久保留，彻底消除 $O(C^2)$ 拼接复制开销，同时在 `RecurrentOutput` 中实时暴露 `per_step_cache_lengths`、`total_kv_cache_positions`、`backfill_kv_positions` 与 `q_projected_positions` 供部署监控。
+     在单请求（$B=1$）、相同统计区间（同为单次调用或同为跨调用累计）且挂载 PKM 时，外部记忆查询次数与完整 `qkv` 活跃查询列数均等于 $\sum_{i=1}^C N_i$（累计时间列字段 `q_projected_positions`、累计 PKM 查询字段 `cumulative_memory_query_count`；多样本 $B>1$ 时还单独报告全宽样本位置数 `q_projected_sample_positions`），而因后续概念首次进入更深轮次所触发的前序冻结态纯 K/V 补齐时间列数为 $\sum_{k=1}^{K_{\max}} L_k - \sum_{i=1}^C N_i$（字段 `backfill_kv_positions`；由 `CausalConceptSelfAttention.project_kv` 仅切片投影 $2 d^2$ 的 K/V 权重，即单位置 $2 d^2$ MACs = **$4 d^2$ FLOPs**，跳过无用 Q 分支）。
+   - **均匀/前重分布按需预留 vs 极端尾端深轮突发的峰值与 GQA 头数边界**（以 `DMLC-15B`，$H_q = 48$，$C=4096$，$\bar{\kappa}=3.0$，`meta` 设备实测缓冲区大小为例）：
+     - *均匀 3 轮或前重深轮（如首概念跑 30 轮、其余跑 $\le 3$ 轮）*：`IncrementalLoopKVCache` 按各轮实际写入需求独立分页扩容（绝不用全局概念总数预分配仅首概念触达的深轮），逻辑容量与物理缓冲区预留均为 **`4.50 GiB`**（紧凑版 `DMLC-3.4B` 为 **`1.50 GiB`**，且单次调用与逐概念流式调用分配一致）；
+     - *刻意构造的极端尾端突发上界（如前 27 个跑 2 轮、中间 4068 个跑 3 轮、唯独第 4096 个末尾概念跑满 30 轮，平均仍为 $\bar{\kappa}=3.0$）*：此时对所有 $k=1\dots 30$ 均有 $L_k = 4096 \implies \sum_k L_k = 30 C = 122,880$，逐轮全量 MHA（48 KV 头）逻辑与预留峰值升至 **`45.00 GiB`**（紧凑版 `DMLC-3.4B` 为 **`15.00 GiB`**；若在 `DMLC-15B` 上改用 **GQA-8KV（8 个 K/V 头，占 48 查询头的 $8/48 = 1/6$）** 则降至 **`7.50 GiB`**，若改用 **8 倍 GQA 压缩（6 个 K/V 头，$6/48 = 1/8$）** 则降至 **`5.63 GiB`**）。**单卡 48 GB 显存预算边界**：`15.01 GB`（`~13.98 GiB`）FP8 常驻权重加 `45.00 GiB` 极端 30 轮全量 MHA K/V 合计约 **`58.98 GiB`**，无法在单张 48 GB 显卡上同时驻留；因此单卡 48 GB 部署虽可宽裕容纳日常均匀/前重 `4.50 GiB` 逐轮 MHA K/V，但若需在 32K 满窗下兜底极端 30 轮尾端突发，必须采用 GQA（如 8 KV 头 `7.50 GiB` / 6 KV 头 `5.63 GiB`）、单套收敛态 K/V（`1.50 GiB`）、尾端最大循环深度上限或主机 K/V 卸载。该极端尾端突发产生 $27 C = 110,592$ 个纯 K/V 补齐位置，按 $L_{\text{core}} \times 4 d^2 \times \frac{27}{8} = 8,153,726,976\text{ FLOPs/token}$ 精算，平摊附加算力从完整 `qkv` 的 `12.23 GFLOPs/token` 降至 **`≈ 8.15 GFLOPs/token`（严格上界 `< 8.16 GFLOPs/token`）**。
+   - **跨调用安全绑定与原子回滚**：`IncrementalLoopKVCache` 绑定创建它的循环核实例与权重代次（`load_state_dict`、切换训练模式或设备/精度迁移后自动拒收旧流缓存以防静默混用旧权重，并提供显式 `reset()` / `clear()` 接口），且在每次追加前完成精度、`inference_mode`、掩码形状与设备预检，异常时原子回滚全部长度与累计计数。
 3. **局部滑窗符号残差解码器环形 `(K, V)` 缓存**（$W_{\text{sym}} = 256 \implies$ 保留 $W_{\text{sym}} - 1 = 255$ 个历史位置，$2 \times L_{\text{dec}} \times 255 \times d_{\text{loc}} \times 2\text{ B}$，与全局序列长度 $T$ 无关）：
    - `DMLC-15B`（$L_{\text{dec}}=8, d_{\text{loc}}=2048$）：$2 \times 8 \times 255 \times 2048 \times 2 = 16,711,680\text{ B} = \mathbf{15.94\text{ MiB}}$；
    - `DMLC-3.4B`（$L_{\text{dec}}=4, d_{\text{loc}}=1536$）：$2 \times 4 \times 255 \times 1536 \times 2 = 6,266,880\text{ B} = \mathbf{5.98\text{ MiB}}$。
@@ -111,11 +111,11 @@ $$\theta_{\text{EMA}} \leftarrow \mu_{\text{ema}} \, \theta_{\text{EMA}} + (1 - 
 | **推理期常驻 GPU HBM 权重 (FP8)** | ~671 GB | ~2,000 GB | **15.01 GB (3.40 GB)**（可选 +1 GB 热槽缓存） | `[理论推算]` | 外部值表钉死主机 CPU 内存，不占 GPU HBM |
 | **主机 DDR5 DRAM 记忆占用 (推理 INT8)** | ~0 GB | ~0 GB | **68.85 GB**（$6.71\times 10^7 \times 1024$ INT8 + FP16 缩放） | `[理论推算]` | 128 GB 主机内存即可完整容纳推理表 |
 | **主机 DDR5 DRAM 记忆占用 (训练 BF16)** | ~0 GB | ~0 GB | **137.44 GB 权重 + 行稀疏梯度 (~数十 MB/步)** | `[原型实测]` 机制 / `[理论推算]` 容量 | `mem_sparse=True` 消除 137 GB 稠密梯度；训练机需 256–512 GB 内存 |
-| **推理最低硬件部署门槛** | 8×H800 (80GB) 节点 | 32×H100 (80GB) 集群 | **单张 24GB–48GB GPU + 128GB DDR5 主机** | `[设计目标]` | 24GB 卡可跑 `DMLC-15B` (FP8, 单套/GQA KV) 或 `DMLC-3.4B` (BF16)；48GB 卡宽裕容纳逐轮全量 MHA KV |
+| **推理最低硬件部署门槛** | 8×H800 (80GB) 节点 | 32×H100 (80GB) 集群 | **单张 24GB–48GB GPU + 128GB DDR5 主机** | `[设计目标]` | 24GB 卡可跑 `DMLC-15B` (FP8, 单套/GQA KV) 或 `DMLC-3.4B`；48GB 卡容纳日常 `4.50 GiB` MHA KV，32K 极端 30 轮尾端突发需 GQA (`7.50`/`5.63 GiB`)、限深或卸载 |
 | **跨卡 EP All-to-All 通信次数/Token** | 116 次 | 192 次 | **0 次（单卡部署无跨卡专家路由）** | `[理论推算]` | 消除跨节点专家并行尾延迟 |
-| **单 Token 计算量 (日常 $\bar{\kappa}=3$ / 深度 $\bar{\kappa}=16$)** | ~74 GFLOPs | ~220 GFLOPs | **9.71–13.13 GFLOPs / 40.7–57.0 GFLOPs** (紧凑版 **2.66 / 7.67**) | `[理论推算]` | 依赖 $\rho=8$、真 K/V 增量、活跃早退及 `step_mlp` 预计算；极端尾端 30 轮纯 K/V 补齐附加 $\le 8.15$ GFLOPs |
+| **单 Token 矩阵算力估算 (日常 $\bar{\kappa}=3$ / 深度 $\bar{\kappa}=16$)** | ~74 GFLOPs | ~220 GFLOPs | **9.71–13.13 GFLOPs / 40.7–57.0 GFLOPs** (紧凑版 **2.66 / 7.67**) | `[理论推算]` | 矩阵乘口径（详见 3.1 节非矩阵项与 `step_mlp` 跨请求缓存边界）；极端尾端 30 轮纯 K/V 补齐附加 $\approx 8.15$ (`< 8.16`) GFLOPs |
 | **Batch=1 每 Token HBM 权重读取量** | ~37.0 GB | ~110.0 GB | **4.83–6.56 GB** (紧凑版 **1.33 GB**；**不假设跨轮 L2 驻留**) | `[理论推算]` | 每轮活跃循环均按实从 HBM 流式读取 `layers` 计费 |
-| **32K 上下文 KV-Cache 占用 (BF16, MHA)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **单套 1.50 GiB**；逐轮 $4 L_{\text{core}} d \sum_k L_k$：**均匀/前重 4.50 GiB，极端尾端 30 轮上界 45.00 GiB (16L)**；紧凑版 **0.50 / 1.50–15.00 GiB (8L)** + **15.94 MiB (5.98 MiB) 局部 K/V** | `[理论推算]` / `[原型实测]` | $C = 4096$，`IncrementalLoopKVCache` 预分配原地写入消除逐步 `torch.cat` 复制；局部保留 255 历史位 |
+| **32K 上下文 KV-Cache 占用 (BF16, MHA)** | ~2.2 GB (MLA) / ~10 GB (GQA) | ~16.4 GB (GQA-8) | **单套 1.50 GiB**；逐轮按需分页 $4 L_{\text{core}} d \sum_k L_k$：**均匀/前重逻辑与预留均 4.50 GiB，极端尾端 30 轮 MHA 上界 45.00 GiB (GQA-8KV 7.50 GiB / 6KV 5.63 GiB)**；紧凑版 **0.50 / 1.50–15.00 GiB** + **15.94 MiB (5.98 MiB) 局部 K/V** | `[理论推算]` / `[原型实测]` | $C = 4096$，`IncrementalLoopKVCache` 按轮次按需分页原地写入（前重不超额预留）；局部保留 255 历史位 |
 | **每千有效语义 Token 相对能耗比** | ~2,800–6,500 J | ~9,500–22,000 J | **~320–680 J** | `[理论推算]` / `[设计目标]` | 按 HBM3 ~12 pJ/bit 与 FP8 ~0.4 pJ/FLOP 折算，尚待实机功耗仪实测 |
 
 ---

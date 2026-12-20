@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -236,14 +236,98 @@ class BeyondMoEModel(nn.Module):
             b_hard=chunk_out.b_hard,
         )
 
-        nat_hit_mask = rec_out.mem_natural_hit_mask
-        nat_hit_rate = (
-            float(nat_hit_mask.float().mean().item())
-            if (nat_hit_mask is not None and nat_hit_mask.numel() > 0)
-            else 0.0
+        bsz, seq_t = input_ids.shape
+        device = input_ids.device
+        raw_hit_mask = rec_out.mem_natural_hit_mask
+        has_targets = raw_hit_mask is not None and raw_hit_mask.numel() > 0
+        raw_hit_rate: Optional[float] = (
+            float(raw_hit_mask.float().mean().item()) if has_targets else None
+        )
+        is_unassisted = slot_overrides is None
+
+        nat_hit_mask = raw_hit_mask if (is_unassisted and has_targets) else None
+        ov_hit_mask = raw_hit_mask if ((not is_unassisted) and has_targets) else None
+        nat_hit_rate = raw_hit_rate if (is_unassisted and has_targets) else None
+        pre_ans_nat_hit_rate = (
+            raw_hit_rate
+            if (fact_target_positions is not None and is_unassisted and has_targets)
+            else None
+        )
+        ov_hit_rate = raw_hit_rate if ((not is_unassisted) and has_targets) else None
+
+        applied_pos = (
+            fact_target_positions.to(device=device)
+            if fact_target_positions is not None
+            else None
+        )
+        applied_ee = (
+            torch.full(
+                (bsz, 1), bool(allow_early_exit), dtype=torch.bool, device=device
+            )
+            if allow_early_exit is not None
+            else None
         )
 
-        is_unassisted = slot_overrides is None
+        hit_per_sample = (
+            raw_hit_mask.float().reshape(bsz, -1).sum(dim=1, keepdim=True)
+            if has_targets
+            else torch.zeros((bsz, 1), dtype=torch.float32, device=device)
+        )
+        hit_cnt_per_sample = (
+            torch.full(
+                (bsz, 1),
+                float(raw_hit_mask.numel() / max(bsz, 1)),
+                dtype=torch.float32,
+                device=device,
+            )
+            if has_targets
+            else torch.zeros((bsz, 1), dtype=torch.float32, device=device)
+        )
+        zero_col = torch.zeros((bsz, 1), dtype=torch.float32, device=device)
+        inv_b = 1.0 / max(bsz, 1)
+        parallel_metrics: Dict[str, torch.Tensor] = {
+            "batch_ones": torch.ones((bsz, 1), dtype=torch.float32, device=device),
+            "token_counts": torch.full(
+                (bsz, 1), float(seq_t), dtype=torch.float32, device=device
+            ),
+            "closed_token_counts": chunk_out.closed_token_counts.float().unsqueeze(1),
+            "chunk_counts": chunk_out.chunk_counts.float().unsqueeze(1),
+            "tail_len": chunk_out.tail_len.float().unsqueeze(1),
+            "backbone_positions": chunk_out.backbone_positions.float().unsqueeze(1),
+            "executed_steps": torch.full(
+                (bsz, 1), int(rec_out.executed_steps), dtype=torch.long, device=device
+            ),
+            "active_concept_steps_share": torch.full(
+                (bsz, 1),
+                float(rec_out.active_concept_steps) * inv_b,
+                dtype=torch.float32,
+                device=device,
+            ),
+            "memory_query_count_share": torch.full(
+                (bsz, 1),
+                float(rec_out.memory_query_count) * inv_b,
+                dtype=torch.float32,
+                device=device,
+            ),
+            "natural_hit_numer": hit_per_sample if (is_unassisted and has_targets) else zero_col,
+            "natural_hit_denom": hit_cnt_per_sample if (is_unassisted and has_targets) else zero_col,
+            "pre_answer_hit_numer": (
+                hit_per_sample
+                if (fact_target_positions is not None and is_unassisted and has_targets)
+                else zero_col
+            ),
+            "pre_answer_hit_denom": (
+                hit_cnt_per_sample
+                if (fact_target_positions is not None and is_unassisted and has_targets)
+                else zero_col
+            ),
+            "override_hit_numer": (
+                hit_per_sample if ((not is_unassisted) and has_targets) else zero_col
+            ),
+            "override_hit_denom": (
+                hit_cnt_per_sample if ((not is_unassisted) and has_targets) else zero_col
+            ),
+        }
 
         return {
             "logits": logits,
@@ -255,6 +339,8 @@ class BeyondMoEModel(nn.Module):
             "concept_valid_mask": chunk_out.valid_mask,
             "concept_end_positions": chunk_out.concept_end_positions,
             "pre_answer_concept_mask": pre_answer_concept_mask,
+            "applied_fact_target_positions": applied_pos,
+            "applied_allow_early_exit": applied_ee,
             "chunk_counts": chunk_out.chunk_counts,
             "closed_token_counts": chunk_out.closed_token_counts,
             "closed_chunk_mean_len": chunk_out.closed_chunk_mean_len,
@@ -275,25 +361,29 @@ class BeyondMoEModel(nn.Module):
             "total_kv_cache_positions": rec_out.total_kv_cache_positions,
             "backfill_kv_positions": rec_out.backfill_kv_positions,
             "q_projected_positions": rec_out.q_projected_positions,
+            "q_projected_sample_positions": rec_out.q_projected_sample_positions,
+            "call_q_projected_positions": rec_out.call_q_projected_positions,
+            "call_q_projected_sample_positions": rec_out.call_q_projected_sample_positions,
+            "call_backfill_kv_positions": rec_out.call_backfill_kv_positions,
+            "cumulative_active_concept_steps": rec_out.cumulative_active_concept_steps,
+            "cumulative_memory_query_count": rec_out.cumulative_memory_query_count,
+            "allocated_kv_positions": rec_out.allocated_kv_positions,
+            "allocated_kv_bytes": rec_out.allocated_kv_bytes,
+            "logical_kv_bytes": rec_out.logical_kv_bytes,
             "mem_balance_loss": rec_out.mem_balance_loss,
             "mem_addressing_loss": rec_out.mem_addressing_loss,
             "mem_natural_hit_mask": nat_hit_mask,
+            "override_assisted_hit_mask": ov_hit_mask,
             "natural_hit_rate": nat_hit_rate,
-            "pre_answer_natural_hit_rate": (
-                nat_hit_rate
-                if (fact_target_positions is not None and is_unassisted)
-                else None
-            ),
-            "override_assisted_hit_rate": (
-                nat_hit_rate if not is_unassisted else None
-            ),
+            "pre_answer_natural_hit_rate": pre_ans_nat_hit_rate,
+            "override_assisted_hit_rate": ov_hit_rate,
             "retrieved_indices": rec_out.last_retrieved_indices,
             "pred_next_z": pred_next_z,
             "ema_target_z": ema_target_z,
             "z_upsampled": z_upsampled,
+            "parallel_metrics": parallel_metrics,
         }
 
-    @torch.no_grad()
     def evaluate_pre_answer_hit_rate(
         self,
         input_ids: torch.Tensor,
@@ -309,6 +399,504 @@ class BeyondMoEModel(nn.Module):
             target_slots=target_slots,
             allow_early_exit=allow_early_exit,
         )
+
+
+def _pad_concept_axis(
+    tensor: Optional[torch.Tensor], target_c: int, pad_value: Any = 0
+) -> Optional[torch.Tensor]:
+    """Pad dim=1 of a [B, C, ...] tensor to deterministic capacity target_c."""
+    if tensor is None:
+        return None
+    cur_c = tensor.size(1)
+    if cur_c >= target_c:
+        return tensor
+    pad_shape = (tensor.size(0), target_c - cur_c, *tensor.shape[2:])
+    pad_tensor = torch.full(
+        pad_shape, pad_value, dtype=tensor.dtype, device=tensor.device
+    )
+    return torch.cat([tensor, pad_tensor], dim=1)
+
+
+class DMLCDataParallelAdapter(nn.Module):
+    """Multi-replica DataParallel output adapter emitting fixed-shape [B, ...] tensors.
+
+    PyTorch scatter_gather.gather cannot concatenate Python float/int/list leaves or
+    variable-chunk-count [B_rep, C_rep, ...] concept tensors across replicas. This
+    adapter pads concept-axis tensors to the deterministic sequence upper bound
+    C_cap = max(T // min_chunk_len, 1) and encodes all scalar/list diagnostics as
+    [B_rep, ...] numerator/denominator tensors for exact post-gather reduction via
+    aggregate_parallel_outputs(...).
+    """
+
+    def __init__(self, model: BeyondMoEModel) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        slot_overrides: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        allow_early_exit: Optional[bool] = None,
+        target_slots: Optional[torch.Tensor] = None,
+        fact_target_positions: Optional[torch.Tensor] = None,
+        use_adaptive_halting: Optional[bool] = None,
+        physical_early_exit: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        out = self.model(
+            input_ids=input_ids,
+            slot_overrides=slot_overrides,
+            allow_early_exit=allow_early_exit,
+            target_slots=target_slots,
+            fact_target_positions=fact_target_positions,
+            use_adaptive_halting=use_adaptive_halting,
+            physical_early_exit=physical_early_exit,
+        )
+        bsz, seq_t = input_ids.shape
+        device = input_ids.device
+        cfg = self.model.cfg
+        eff_min = max(min(int(cfg.min_chunk_len), int(cfg.max_chunk_len)), 1)
+        c_cap = max(seq_t // eff_min, 1)
+        max_loops = int(cfg.max_loops)
+        inv_b = 1.0 / max(bsz, 1)
+
+        step_active = out["per_step_active_counts"] or []
+        step_cache = out["per_step_cache_lengths"] or []
+        step_active_pad = list(step_active) + [0] * max(0, max_loops - len(step_active))
+        step_cache_pad = list(step_cache) + [0] * max(0, max_loops - len(step_cache))
+
+        step_active_t = (
+            torch.tensor(step_active_pad[:max_loops], dtype=torch.float32, device=device)
+            .unsqueeze(0)
+            .expand(bsz, -1)
+            * inv_b
+        )
+        step_cache_t = (
+            torch.tensor(step_cache_pad[:max_loops], dtype=torch.long, device=device)
+            .unsqueeze(0)
+            .expand(bsz, -1)
+            .contiguous()
+        )
+
+        # Exact eligible-sample weight for sample-averaged addressing loss aggregation
+        valid_mask = out["concept_valid_mask"]
+        pre_mask = out["pre_answer_concept_mask"]
+        if pre_mask is not None:
+            if pre_mask.dim() == 2:
+                sample_elig = (valid_mask.bool() & pre_mask.bool()).any(dim=1)
+            else:
+                sample_elig = (
+                    valid_mask.bool().unsqueeze(-1) & pre_mask.bool()
+                ).reshape(bsz, -1).any(dim=1)
+        else:
+            sample_elig = valid_mask.bool().any(dim=1)
+        addr_sample_weight = float(sample_elig.sum().item())
+
+        addr_loss = out["mem_addressing_loss"]
+        if addr_loss is not None:
+            addr_numer = (
+                (addr_loss * addr_sample_weight * inv_b).reshape(1, 1).expand(bsz, 1)
+            )
+            addr_denom = torch.full(
+                (bsz, 1),
+                addr_sample_weight * inv_b,
+                dtype=torch.float32,
+                device=device,
+            )
+            addr_rep = addr_loss.reshape(1, 1).expand(bsz, 1)
+        else:
+            addr_numer = None
+            addr_denom = None
+            addr_rep = None
+
+        bal_weight = max(float(out["active_concept_steps"]), 1.0)
+        bal_loss = out["mem_balance_loss"]
+        bal_numer = (bal_loss * bal_weight * inv_b).reshape(1, 1).expand(bsz, 1)
+        bal_denom = torch.full(
+            (bsz, 1), bal_weight * inv_b, dtype=torch.float32, device=device
+        )
+
+        pm = out["parallel_metrics"]
+        return {
+            "logits": out["logits"],
+            "local_logits": out["local_logits"],
+            "boundary_probs": out["boundary_probs"],
+            "b_hard": out["b_hard"],
+            "b_ste": out["b_ste"],
+            "concepts": _pad_concept_axis(out["concepts"], c_cap, 0.0),
+            "concept_valid_mask": _pad_concept_axis(
+                out["concept_valid_mask"], c_cap, False
+            ),
+            "concept_end_positions": _pad_concept_axis(
+                out["concept_end_positions"], c_cap, -1
+            ),
+            "pre_answer_concept_mask": _pad_concept_axis(
+                out["pre_answer_concept_mask"], c_cap, False
+            ),
+            "applied_fact_target_positions": out["applied_fact_target_positions"],
+            "applied_allow_early_exit": out["applied_allow_early_exit"],
+            "chunk_counts": out["chunk_counts"],
+            "closed_token_counts": out["closed_token_counts"],
+            "closed_chunk_mean_len": torch.full(
+                (bsz, 1),
+                float(out["closed_chunk_mean_len"]),
+                dtype=torch.float32,
+                device=device,
+            ),
+            "tail_len": out["tail_len"],
+            "mean_tail_len": torch.full(
+                (bsz, 1), float(out["mean_tail_len"]), dtype=torch.float32, device=device
+            ),
+            "backbone_positions": out["backbone_positions"],
+            "total_backbone_positions": pm["backbone_positions"],
+            "compression_ratio": torch.full(
+                (bsz, 1),
+                float(out["compression_ratio"]),
+                dtype=torch.float32,
+                device=device,
+            ),
+            "effective_compression_ratio": torch.full(
+                (bsz, 1),
+                float(out["effective_compression_ratio"]),
+                dtype=torch.float32,
+                device=device,
+            ),
+            "recurrent_latent": _pad_concept_axis(out["recurrent_latent"], c_cap, 0.0),
+            "step_probs": _pad_concept_axis(out["step_probs"], c_cap, 0.0),
+            "expected_steps": _pad_concept_axis(out["expected_steps"], c_cap, 0.0),
+            "executed_steps": pm["executed_steps"],
+            "active_concept_steps": pm["active_concept_steps_share"],
+            "memory_query_count": pm["memory_query_count_share"],
+            "per_step_active_counts": step_active_t,
+            "per_step_cache_lengths": step_cache_t,
+            "total_kv_cache_positions": torch.full(
+                (bsz, 1),
+                int(out["total_kv_cache_positions"]),
+                dtype=torch.long,
+                device=device,
+            ),
+            "backfill_kv_positions": torch.full(
+                (bsz, 1),
+                int(out["backfill_kv_positions"]),
+                dtype=torch.long,
+                device=device,
+            ),
+            "q_projected_positions": torch.full(
+                (bsz, 1),
+                int(out["q_projected_positions"]),
+                dtype=torch.long,
+                device=device,
+            ),
+            "mem_balance_loss": bal_loss.reshape(1, 1).expand(bsz, 1),
+            "parallel_bal_loss_numer": bal_numer,
+            "parallel_bal_loss_denom": bal_denom,
+            "mem_addressing_loss": addr_rep,
+            "parallel_addr_loss_numer": addr_numer,
+            "parallel_addr_loss_denom": addr_denom,
+            "mem_natural_hit_mask": out["mem_natural_hit_mask"],
+            "override_assisted_hit_mask": out["override_assisted_hit_mask"],
+            "natural_hit_rate": (
+                torch.full(
+                    (bsz, 1),
+                    float(out["natural_hit_rate"]),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if out["natural_hit_rate"] is not None
+                else None
+            ),
+            "pre_answer_natural_hit_rate": (
+                torch.full(
+                    (bsz, 1),
+                    float(out["pre_answer_natural_hit_rate"]),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if out["pre_answer_natural_hit_rate"] is not None
+                else None
+            ),
+            "override_assisted_hit_rate": (
+                torch.full(
+                    (bsz, 1),
+                    float(out["override_assisted_hit_rate"]),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if out["override_assisted_hit_rate"] is not None
+                else None
+            ),
+            "retrieved_indices": _pad_concept_axis(out["retrieved_indices"], c_cap, 0),
+            "pred_next_z": _pad_concept_axis(out["pred_next_z"], c_cap, 0.0),
+            "ema_target_z": _pad_concept_axis(out["ema_target_z"], c_cap, 0.0),
+            "z_upsampled": out["z_upsampled"],
+            "parallel_metrics": pm,
+        }
+
+
+def _cat_replica_tree(outputs: Sequence[Any], dim: int = 0) -> Any:
+    """Device-agnostic equivalent of scatter_gather.gather_map supporting CPU & CUDA."""
+    first = outputs[0]
+    if isinstance(first, torch.Tensor):
+        return torch.cat(list(outputs), dim=dim)
+    if first is None:
+        return None
+    if isinstance(first, dict):
+        if not all(isinstance(d, dict) and len(first) == len(d) for d in outputs):
+            raise ValueError("All replica dicts must have identical keys.")
+        return type(first)(
+            (k, _cat_replica_tree([d[k] for d in outputs], dim=dim)) for k in first
+        )
+    raise TypeError(
+        f"Unsupported non-tensor replica output leaf type {type(first).__name__}."
+    )
+
+
+def aggregate_parallel_outputs(
+    gathered_or_replicas: Union[Dict[str, Any], Sequence[Dict[str, Any]]]
+) -> Dict[str, Any]:
+    """Reduce DataParallel-gathered (or multi-replica sequence) outputs to BeyondMoEModel schema."""
+    if isinstance(gathered_or_replicas, dict):
+        gathered = gathered_or_replicas
+    else:
+        if len(gathered_or_replicas) == 0:
+            raise ValueError("gathered_or_replicas sequence must not be empty.")
+        gathered = _cat_replica_tree(gathered_or_replicas, dim=0)
+    pm = gathered["parallel_metrics"]
+    total_tokens = float(pm["token_counts"].sum().item())
+    total_closed_tokens = float(pm["closed_token_counts"].sum().item())
+    total_chunks = float(pm["chunk_counts"].sum().item())
+    total_tail = float(pm["tail_len"].sum().item())
+    total_backbone = int(round(float(pm["backbone_positions"].sum().item())))
+    bsz = int(gathered["logits"].size(0))
+
+    c_actual = max(int(gathered["chunk_counts"].max().item()) if bsz > 0 else 0, 1)
+
+    def _trim(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        if t is None:
+            return None
+        return t[:, :c_actual]
+
+    exec_steps = int(pm["executed_steps"].max().item()) if bsz > 0 else 0
+    active_steps = int(round(float(pm["active_concept_steps_share"].sum().item())))
+    mem_queries = int(round(float(pm["memory_query_count_share"].sum().item())))
+
+    step_active_vec = gathered["per_step_active_counts"].sum(dim=0)[:exec_steps]
+    per_step_active: List[int] = [
+        int(round(float(v.item()))) for v in step_active_vec
+    ]
+    step_cache_vec = gathered["per_step_cache_lengths"].max(dim=0).values[:exec_steps]
+    per_step_cache: List[int] = [int(v.item()) for v in step_cache_vec]
+
+    bal_numer = gathered.get("parallel_bal_loss_numer")
+    bal_denom = gathered.get("parallel_bal_loss_denom")
+    if isinstance(bal_numer, torch.Tensor) and isinstance(bal_denom, torch.Tensor):
+        mem_balance = bal_numer.sum() / bal_denom.sum().clamp_min(1.0)
+    else:
+        mem_balance = gathered["mem_balance_loss"].mean()
+
+    addr_numer = gathered.get("parallel_addr_loss_numer")
+    addr_denom = gathered.get("parallel_addr_loss_denom")
+    if isinstance(addr_numer, torch.Tensor) and isinstance(addr_denom, torch.Tensor):
+        if float(addr_denom.sum().item()) > 0.0:
+            mem_addr: Optional[torch.Tensor] = addr_numer.sum() / addr_denom.sum()
+        else:
+            mem_addr = addr_numer.sum() * 0.0
+    elif gathered.get("mem_addressing_loss") is not None:
+        mem_addr = gathered["mem_addressing_loss"].mean()
+    else:
+        mem_addr = None
+
+    def _ratio_or_none(numer_key: str, denom_key: str) -> Optional[float]:
+        denom = float(pm[denom_key].sum().item())
+        if denom <= 0.0:
+            return None
+        return float(pm[numer_key].sum().item()) / denom
+
+    closed_mean_len = (
+        total_closed_tokens / total_chunks if total_chunks > 0.0 else 0.0
+    )
+    mean_tail_len = total_tail / max(bsz, 1)
+    comp_ratio = total_tokens / max(total_chunks, 1.0)
+    eff_comp_ratio = total_tokens / max(float(total_backbone), 1.0)
+
+    res = dict(gathered)
+    res.update(
+        {
+            "concepts": _trim(gathered["concepts"]),
+            "concept_valid_mask": _trim(gathered["concept_valid_mask"]),
+            "concept_end_positions": _trim(gathered["concept_end_positions"]),
+            "pre_answer_concept_mask": _trim(gathered["pre_answer_concept_mask"]),
+            "recurrent_latent": _trim(gathered["recurrent_latent"]),
+            "step_probs": _trim(gathered["step_probs"]),
+            "expected_steps": _trim(gathered["expected_steps"]),
+            "retrieved_indices": _trim(gathered["retrieved_indices"]),
+            "pred_next_z": _trim(gathered["pred_next_z"]),
+            "ema_target_z": _trim(gathered["ema_target_z"]),
+            "closed_chunk_mean_len": closed_mean_len,
+            "mean_tail_len": mean_tail_len,
+            "total_backbone_positions": total_backbone,
+            "compression_ratio": comp_ratio,
+            "effective_compression_ratio": eff_comp_ratio,
+            "executed_steps": exec_steps,
+            "active_concept_steps": active_steps,
+            "memory_query_count": mem_queries,
+            "per_step_active_counts": per_step_active,
+            "per_step_cache_lengths": per_step_cache,
+            "total_kv_cache_positions": sum(per_step_cache),
+            "backfill_kv_positions": int(
+                gathered["backfill_kv_positions"].max().item()
+            ),
+            "q_projected_positions": int(
+                gathered["q_projected_positions"].max().item()
+            ),
+            "mem_balance_loss": mem_balance,
+            "mem_addressing_loss": mem_addr,
+            "natural_hit_rate": _ratio_or_none(
+                "natural_hit_numer", "natural_hit_denom"
+            ),
+            "pre_answer_natural_hit_rate": _ratio_or_none(
+                "pre_answer_hit_numer", "pre_answer_hit_denom"
+            ),
+            "override_assisted_hit_rate": _ratio_or_none(
+                "override_hit_numer", "override_hit_denom"
+            ),
+        }
+    )
+    return res
+
+
+class DMLCJointDDPModule(nn.Module):
+    """Single-forward DDP training wrapper unifying composite and counterfactual objectives.
+
+    Executes main BeyondMoEModel forward + world_predictor (via DMLCCompositeLoss) and
+    CounterfactualFactPerturber inside one DDP-managed forward() call. Anchors dense
+    trainable parameters with zero-valued graph connections so PyTorch DistributedDataParallel
+    synchronizes all gradient buckets reliably across iterations under both
+    find_unused_parameters=False and find_unused_parameters=True, for:
+      1. Joint training (criterion + cf_weight * cf_perturber),
+      2. Main-only training (criterion only), and
+      3. Counterfactual-only training (cf_perturber only),
+    even when a subset of ranks receives a homogeneous-attribute batch (valid_pair_count == 0).
+    """
+
+    def __init__(
+        self,
+        model: BeyondMoEModel,
+        criterion: Optional[DMLCCompositeLoss] = None,
+        cf_perturber: Optional[CounterfactualFactPerturber] = None,
+        cf_weight: float = 0.5,
+    ) -> None:
+        super().__init__()
+        if criterion is None and cf_perturber is None:
+            raise ValueError(
+                "DMLCJointDDPModule requires at least one of 'criterion' or 'cf_perturber'."
+            )
+        self.model = model
+        self.criterion = criterion
+        self.cf_perturber = cf_perturber
+        self.cf_weight = float(cf_weight)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        fact_target_positions: Optional[torch.Tensor] = None,
+        entity_slot_indices: Optional[torch.Tensor] = None,
+        entity_positions: Optional[torch.Tensor] = None,
+        randomize_derangement: bool = True,
+        allow_early_exit: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        if self.cf_perturber is not None and fact_target_positions is None:
+            raise ValueError(
+                "fact_target_positions is required when cf_perturber is configured."
+            )
+
+        main_out: Optional[Dict[str, Any]] = None
+        comp_losses: Optional[Dict[str, torch.Tensor]] = None
+        if self.criterion is not None:
+            main_out = self.model(
+                input_ids,
+                slot_overrides=None,
+                allow_early_exit=allow_early_exit,
+                target_slots=entity_slot_indices,
+                fact_target_positions=fact_target_positions,
+            )
+            comp_losses = self.criterion(
+                input_ids, main_out, predictor=self.model.world_predictor
+            )
+
+        cf_out = None
+        if self.cf_perturber is not None:
+            assert fact_target_positions is not None
+            cf_out = self.cf_perturber(
+                model=self.model,
+                input_ids=input_ids,
+                fact_target_positions=fact_target_positions,
+                entity_slot_indices=entity_slot_indices,
+                entity_positions=entity_positions,
+                randomize_derangement=randomize_derangement,
+                allow_early_exit=allow_early_exit,
+            )
+
+        if comp_losses is not None and cf_out is not None:
+            raw_loss = comp_losses["total_loss"] + self.cf_weight * cf_out.total_cf_loss
+        elif comp_losses is not None:
+            raw_loss = comp_losses["total_loss"]
+        else:
+            assert cf_out is not None
+            raw_loss = cf_out.total_cf_loss
+
+        sparse_val_weight = (
+            self.model.external_memory.value_bank.weight
+            if getattr(self.model.external_memory, "sparse", False)
+            else None
+        )
+        param_anchor = torch.zeros((), device=input_ids.device, dtype=torch.float32)
+        for p in self.parameters():
+            if p.requires_grad and p is not sparse_val_weight and p.numel() > 0:
+                param_anchor = param_anchor + p.reshape(-1)[0].float() * 0.0
+        total_loss = raw_loss + param_anchor.to(dtype=raw_loss.dtype)
+
+        return {
+            "loss": total_loss,
+            "main_loss": (
+                comp_losses["total_loss"].detach() if comp_losses is not None else None
+            ),
+            "cf_loss": (
+                cf_out.total_cf_loss.detach() if cf_out is not None else None
+            ),
+            "ar_loss": (
+                comp_losses["ar_loss"].detach() if comp_losses is not None else None
+            ),
+            "world_cfm_loss": (
+                comp_losses["world_cfm_loss"].detach()
+                if comp_losses is not None
+                else None
+            ),
+            "addressing_loss": (
+                cf_out.addressing_loss.detach()
+                if (cf_out is not None and cf_out.addressing_loss is not None)
+                else (
+                    main_out["mem_addressing_loss"].detach()
+                    if (
+                        main_out is not None
+                        and main_out.get("mem_addressing_loss") is not None
+                    )
+                    else None
+                )
+            ),
+            "pre_answer_natural_hit_rate": (
+                cf_out.pre_answer_natural_hit_rate
+                if cf_out is not None
+                else (
+                    main_out.get("pre_answer_natural_hit_rate")
+                    if main_out is not None
+                    else None
+                )
+            ),
+            "valid_pair_count": cf_out.valid_pair_count if cf_out is not None else 0,
+            "hit_eval_sample_count": (
+                cf_out.hit_eval_sample_count if cf_out is not None else 0
+            ),
+        }
 
 
 def _run_smoke_demo() -> None:

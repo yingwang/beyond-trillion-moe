@@ -502,21 +502,26 @@ class LatentWorldPredictor(nn.Module):
         self, context_h: torch.Tensor, steps: int = 8
     ) -> torch.Tensor:
         """Integrate midpoint ODE from N(0, I) at tau=0 to tau=1 given context_h."""
-        z = torch.randn_like(context_h)
-        dt = 1.0 / max(steps, 1)
-        for s in range(steps):
-            t0 = torch.full(
-                (*context_h.shape[:-1], 1),
-                s * dt,
-                device=context_h.device,
-                dtype=context_h.dtype,
-            )
-            v0 = self.predict_velocity(z, t0, context_h)
-            z_mid = z + 0.5 * dt * v0
-            t_mid = t0 + 0.5 * dt
-            v_mid = self.predict_velocity(z_mid, t_mid, context_h)
-            z = z + dt * v_mid
-        return z
+        prev_cache = torch.is_autocast_cache_enabled()
+        torch.set_autocast_cache_enabled(False)
+        try:
+            z = torch.randn_like(context_h)
+            dt = 1.0 / max(steps, 1)
+            for s in range(steps):
+                t0 = torch.full(
+                    (*context_h.shape[:-1], 1),
+                    s * dt,
+                    device=context_h.device,
+                    dtype=context_h.dtype,
+                )
+                v0 = self.predict_velocity(z, t0, context_h)
+                z_mid = z + 0.5 * dt * v0
+                t_mid = t0 + 0.5 * dt
+                v_mid = self.predict_velocity(z_mid, t_mid, context_h)
+                z = z + dt * v_mid
+            return z
+        finally:
+            torch.set_autocast_cache_enabled(prev_cache)
 
 
 class WindowedSymbolicAttentionLayer(nn.Module):

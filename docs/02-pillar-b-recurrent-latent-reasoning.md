@@ -40,7 +40,7 @@ flowchart LR
    $$r_c^{(k-1)} = \begin{cases} z_c^{\text{state},(k-1)} + g_k \odot \big(W_{\text{inj}} z_c^{(0)}\big), & a_c^{(k)} = 1 \\[4pt] z_c^{\text{state},(k-1)}, & a_c^{(k)} = 0 \end{cases}$$
    其中 $g_k = \sigma(w_g^\top e_k + b_g)$ 为步依赖注入门。
 2. **步条件化 AdaLN-Zero 共享层组变换与逐层冻结**：令步嵌入 $e_k$ 经两层 MLP 生成各子层调制参数 $(\gamma_{k,l}, \beta_{k,l}, \alpha_{k,l})$。对物理子层 $l = 1, \dots, L_{\text{core}}$，令 $y_0 = r^{(k-1)}$：
-   - 对所有位置构造因果自注意力键值（其中已停机前序位置 $c' < c$ 暴露的恰为其停机时刻锁定的稳态向量 $z_{c'}^{\text{state},(N_{c'})}$），但**残差更新仅写入当前活跃位置 $a_c^{(k)} = 1$**（注：在批级并行模式 `forward` 中，只要当前循环步仍有至少一个未停机概念 $|\mathcal{A}_k| > 0$，共享自注意力与前馈子层仍在当前步按序列宽度 $C$ 执行张量计算；仅外部记忆查询按活跃子集 $|\mathcal{A}_k|$ 稀疏打包，且当整批全部停机 $\mathcal{A}_k = \varnothing$ 时物理跳出外层循环；而在自回归流式增量模式 `forward_incremental(..., cache=cache)` 中，通过可跨调用持久化的预分配/分页缓存 `IncrementalLoopKVCache` 原地写入逐 `(loop_k, layer_l)` 的真 `(K, V)` 缓存，消除逐步 `torch.cat` 前缀重写流量，每个活跃概念步仅以 `q_len = 1` 跑完整 `qkv`，而当后续概念首次进入更深轮次 $k$ 时对前序已冻结位置仅执行 `project_kv` 纯 K/V 补齐投影——跳过无用 Q 分支，将补齐投影算力降至 $2 d^2$）：
+   - 对所有有效位置构造因果自注意力键值（两条路径均在输入投影前清理无效填充位并在 SDPA 注意力掩码中严格屏蔽 `valid_mask == False` 的历史无效键，包括跨多次流式追加位于序列中段的早先批次尾部填充位；已停机前序有效位置 $c' < c$ 暴露的恰为其停机时刻锁定的稳态向量 $z_{c'}^{\text{state},(N_{c'})}$），但**残差更新仅写入当前活跃位置 $a_c^{(k)} = 1$**（注：在批级并行模式 `forward` 中，只要当前循环步仍有至少一个未停机概念 $|\mathcal{A}_k| > 0$，共享自注意力与前馈子层仍在当前步按序列宽度 $C$ 执行张量计算；仅外部记忆查询按活跃子集 $|\mathcal{A}_k|$ 稀疏打包，且当整批全部停机 $\mathcal{A}_k = \varnothing$ 时物理跳出外层循环；而在自回归流式增量模式 `forward_incremental(..., cache=cache)` 中，通过绑定模型实例与权重代次、逐轮按需分页分配的 `IncrementalLoopKVCache` 原地写入逐 `(loop_k, layer_l)` 的真 `(K, V)` 与有效位缓存，消除逐步 `torch.cat` 前缀重写流量，每个活跃概念步仅以 `q_len = 1` 跑完整 `qkv`，而当后续概念首次进入更深轮次 $k$ 时对前序已冻结位置仅执行 `project_kv` 纯 K/V 补齐投影——跳过无用 Q 分支，单补齐位置权重/乘加数从 $3 d^2$ 降至 $2 d^2$ MACs，即按第 4 章 $1\text{ MAC} = 2\text{ FLOPs}$ 口径为 **$4 d^2$ FLOPs**）：
      $$\tilde{y}_{l,c} = y_{l-1,c} + a_c^{(k)} \cdot \alpha_{k,l}^{\text{attn}} \odot \operatorname{CausalAttn}_\theta\!\Big(\operatorname{AdaRMSNorm}(y_{l-1}; \gamma_{k,l}^{\text{attn}}, \beta_{k,l}^{\text{attn}})\Big)_c$$
    - **活跃位置稀疏打包外部记忆查询（Active-Only Memory Packing）**：在挂载 `ProductKeyExternalMemory` 的中间层 $l_{\text{mem}}$，收集批内所有活跃坐标集合 $\mathcal{A}_k = \{(b, c) \mid a_{b,c}^{(k)} = 1\}$，仅将形状为 $[1, |\mathcal{A}_k|, d]$ 的活跃子集送入 PKM 检索与值表 Gather，再散列写回活跃位置。已停机位置与填充位置既不消耗任何子码本内积算力，也不触发任何主机 DRAM 槽位读取！
    - SwiGLU 前馈子层与输出 `RMSNorm` 同样严格受活跃掩码 $a_c^{(k)}$ 保护：
@@ -48,7 +48,8 @@ flowchart LR
 
 > **定理 2.1（同自适应停机规则下批早退、满轮逻辑冻结与真 K/V 增量推理等价定理，`[原型实测]`）**：
 > 在早期未冻结已停机状态的循环实现中，若前序概念 $c_1$ 在第 1 步即满足 $S_{c_1}^{(1)} < \epsilon_{\text{halt}}$，而后续概念 $c_2 > c_1$ 需要循环 6 步：当批内因为 $c_2$ 未停机而继续运行第 $2\dots 6$ 步时，若 $c_1$ 的状态继续演化，则 $c_2$ 在第 $2\dots 6$ 步通过 `CausalAttn` 读到的是 $c_1$ 停机后继续漂移的未采用状态；而当序列截断至 $c_1$ 单独推理早退、或采用增量缓存解码时，$c_1$ 在第 1 步后即停止更新，导致两种模式下 $z^{\text{out}}$ 出现显著数值偏差。
-> `LoopedReasoningCore` 将**逻辑停机冻结规则**（`use_adaptive_halting`）与**外层物理跳出优化**（`physical_early_exit`）显式解耦。在共享同一自适应停机规则（`use_adaptive_halting=True`）的三条执行路径下——即：（1）**批级物理早退模式** `forward(allow_early_exit=True)`（等价于 `use_adaptive_halting=True, physical_early_exit=True`）、（2）**跑满 $K_{\max}$ 轮的逻辑冻结参考模式** `forward(use_adaptive_halting=True, physical_early_exit=False)`、以及（3）**逐概念步维护逐 `(k, l)` 真 `(K, V)` 缓存的增量模式** `forward_incremental`——对任意 $k > N_{c_1}$ 恒有 $z_{c_1}^{\text{state},(k)} \equiv z_{c_1}^{\text{state},(N_{c_1})}$ 且 $p_{c_1}^{(k)} \equiv 0$，所有概念位置的输出潜向量、停机步分布与外部记忆查询次数在数学上严格等价（`[原型实测]`：在种子 7 模型、种子 23 的 `[2, 5, 64]` 输入及 `halt_head.bias=1.6` 探针下，三条路径均精确执行 `20` 次 PKM 查询；批早退与满轮逻辑冻结参考模式最大绝对差为 `0.0`，与 `forward_incremental` 潜向量最大绝对差为 `4.77 × 10⁻⁷`、停机概率最大绝对差为 `1.19 × 10⁻⁷`；在 8 概念 × 3 轮增量测试中，第 0 层 `qkv` 投影位置数从旧实现的 `132` 精确降至 `24`）。
+> `LoopedReasoningCore` 将**逻辑停机冻结规则**（`use_adaptive_halting`）与**外层物理跳出优化**（`physical_early_exit`）显式解耦。在**精确实数算术及离散停机步 $N_c$、Top-$k$ 记忆路由选择一致**的前提下，共享同一自适应停机规则（`use_adaptive_halting=True`）的三条执行路径——即：（1）**批级物理早退模式** `forward(allow_early_exit=True)`（等价于 `use_adaptive_halting=True, physical_early_exit=True`）、（2）**跑满 $K_{\max}$ 轮的逻辑冻结参考模式** `forward(use_adaptive_halting=True, physical_early_exit=False)`、以及（3）**逐概念步维护逐 `(k, l)` 真 `(K, V)` 缓存的增量模式** `forward_incremental`——对任意 $k > N_{c_1}$ 恒有 $z_{c_1}^{\text{state},(k)} \equiv z_{c_1}^{\text{state},(N_{c_1})}$ 且 $p_{c_1}^{(k)} \equiv 0$，所有有效概念位置的输出潜向量、停机步分布与外部记忆查询次数恒等。
+> **有限精度浮点边界与实测观测范围（`[原型实测]`）**：在有限精度浮点（FP32 / BF16）下，批级全宽 SDPA 与逐概念 `q_len=1` SDPA 之间存在 $\sim 10^{-7}$ 量级的归约舍入差；若某位置的生存概率 $S_c^{(k)}$ 恰好落在早退阈值 $\epsilon_{\text{halt}}$ 的双路径舍入分歧区间内（例如对抗构造将 `halt_eps` 精确设在两条 FP32 路径首次生存概率之间的 `0.6614536046981812`，或子码本分数在 Top-$k_0 / k$ 截断边界精确近并列），离散分支跳变会使两路径停机轮数相差 1 轮并放大潜向量差（该现象源于硬阈值阶跃函数的不连续性，而非读取未来词泄漏）。在远离硬阈值并列点的常规工作区（如默认 `halt_eps=0.08` 下跨 12 个随机种子 × FP32 / BF16 autocast / 直接 BF16 共 36 组异长双样本测试，以及种子 7 模型、`halt_head.bias=1.6` 探针），未发生任何离散停机或检索分歧：批早退与满轮逻辑冻结最大差为 `0.0`，批处理与单次/五段分块流式 `forward_incremental` 最大潜向量绝对差均观测在 **$\le 7.15 \times 10^{-7}$** 以内（分块流式与整段增量最大差为 `0.0`）。
 > **适用范围边界（与固定深度无停机模式的区分）**：当显式调用 `forward(allow_early_exit=False)`（即 `use_adaptive_halting=False`）时，模型进入**固定深度无早退演化模式**（用于固定深度训练或消融对照），此时不触发阈值停机截断（`halts_now = False`），所有有效概念均持续演化跑满 $K_{\max}$ 轮（同探针下执行全部 `60` 次 PKM 查询，潜状态继续演化），因此该模式与上述三条自适应停机路径具有不同的动力学语义，不在等价范围内。
 
 ---
@@ -73,14 +74,19 @@ $$p_c^{(k)} = \begin{cases} S_c^{(k-1)} \lambda_c^{(k)}, & 1 \le k < N_c \\[4pt]
 
 $$z_c^{\text{out}} = \sum_{k=1}^{N_c} p_c^{(k)} \tilde{z}_c^{(k)}, \qquad \bar{\kappa}_c = \sum_{k=1}^{N_c} k \cdot p_c^{(k)}$$
 
-### 3.2 四项严格区分的算力与步数核算指标（`[原型实测]`）
+### 3.2 步数、投影单位与单次/累计统计口径严格区分（`[原型实测]`）
 
-为避免将“软概率加权期望步数”误当作“硬件实际执行的循环开销”，`RecurrentCoreOutput` 同时独立报告四项物理含义截然不同的指标：
+为避免将“软概率加权期望步数”、“时间列计数”、“批宽样本位置计数”以及“流式单次调用与跨调用累计计数”混为一谈，`RecurrentOutput` 同时独立暴露以下正交字段：
 
-1. **`expected_steps` ($\bar{\kappa}_{b,c} = \sum_k k p_{b,c}^{(k)}$)**：可微停机概率分布下的期望步数，用于监控思考深度分布；
-2. **`executed_steps` ($\max_{b,c} N_{b,c}$)**：当前批次外层 Python/CUDA 循环实际迭代的轮次数（受批内最慢未停机概念制约）；
-3. **`active_concept_steps` ($\sum_{k=1}^{\text{executed}} |\mathcal{A}_k|$)**：全批次实际处于未停机活跃状态的概念-循环步总数（反映增量解码或稀疏打包下的真实活跃工作量）；
-4. **`memory_query_count`**：实际送入 `ProductKeyExternalMemory` 执行检索与值表 Gather 的活跃概念查询总次数（等于挂载记忆层在各步接收到的 $|\mathcal{A}_k|$ 之和）。
+1. **`expected_steps` ($\bar{\kappa}_{b,c} = \sum_k k p_{b,c}^{(k)}$)**：可微停机概率分布下的连续期望步数；
+2. **`executed_steps` ($\max_{b,c} N_{b,c}$)**：当前调用外层循环实际执行的物理轮次数；
+3. **有效 $(b, c)$ 样本-概念步与外部记忆查询计数（区分本次调用与流式累计）**：
+   - `active_concept_steps` / `memory_query_count`：**本次调用内**处于活跃未停机状态的有效 $(b, c)$ 样本概念步总数与实际触发 PKM 检索次数；
+   - `cumulative_active_concept_steps` / `cumulative_memory_query_count`：跨多次 `forward_incremental` 流式调用的**历史累计**活跃样本概念步与 PKM 查询总数；
+4. **每层时间列位置数 vs 全批宽投影样本位置数 vs 逻辑/物理缓存容量**：
+   - `q_projected_positions` / `backfill_kv_positions`（及单次增量 `call_q_projected_positions` / `call_backfill_kv_positions`）：按**时间列（至少一个样本在该列活跃）**统计的累计 / 本次 QKV 查询列数与纯 K/V 补齐列数（仅在单请求 $B=1$、相同统计区间且挂载 PKM 时，`q_projected_positions` 才与对应区间的 PKM 查询次数数值相等）；
+   - `q_projected_sample_positions`（及 `call_q_projected_sample_positions`）：按实际送入 `qkv` 线性层的 **$B \times \text{列宽}$ 样本位置总数**统计的物理投影工作量；
+   - `total_kv_cache_positions` / `logical_kv_bytes` vs `allocated_kv_positions` / `allocated_kv_bytes`：分别报告 $\sum_k L_k$ 逻辑有效前缀容量与分页缓冲区实际已分配物理容量。
 
 ### 3.3 严格有效掩码保护的几何先验 KL 正则化损失
 

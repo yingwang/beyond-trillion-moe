@@ -53,11 +53,11 @@ flowchart TB
 | **稠密算子参数量 (`meta` 精确复核)** | 671 B 总参 / 37 B 激活 | 2,000 B 总参 / 110 B 激活 | **15.01B** (`15,011,934,212`)；紧凑版 **3.40B** (`2.40B` 循环核) | `[原型实测]` | `BeyondMoEModel(cfg).parameter_breakdown()` 在 `meta` 设备精确复算（见第 0、4 章） |
 | **常驻 HBM 模型权重 (FP8 / BF16)** | ~671 GB (FP8) | ~2,000 GB (FP8) | **15.01 GB (FP8) / 30.02 GB (BF16)**（不含热槽缓存） | `[理论推算]` | 百科值表从 FFN 剥离并通过 `_apply` 钉死在主机 CPU 内存 |
 | **外部知识库容量（推理 / 训练）** | 0（混杂于专家 FFN） | 0（混杂于专家 FFN） | **6.71×10⁷ 槽位**：推理 INT8 **68.85 GB**；训练 BF16 主表 **137.44 GB** + 行稀疏梯度 | `[原型实测]` / `[理论推算]` | $8192^2 \times 1024$ 槽位；`mem_sparse=True` 仅对命中行分配 COO 稀疏梯度 |
-| **推理节点最低配置** | 8×H800/H100 (80GB) | 32×H100 / 16×B200 | **单卡 24GB–48GB GPU + 128GB/256GB 主机内存** | `[设计目标]` | 单卡容纳稠密核权重与概念 KV，消除跨节点 EP All-to-All 通信 |
-| **等效逻辑计算深度** | 固定 61 层 | 固定 96–128 层 | **物理 16 层 × 循环 1–30 步（等效 16–480 层；紧凑版 8×30=240 层）** | `[原型实测]` | 支持第 1 步即停机早退；同自适应停机规则下批早退、满轮逻辑冻结与真 K/V 增量解码精确等价 |
+| **推理节点最低配置** | 8×H800/H100 (80GB) | 32×H100 / 16×B200 | **单卡 24GB–48GB GPU + 128GB/256GB 主机内存** | `[设计目标]` | 48GB 卡容纳 `15.01 GB` FP8 权重 + 日常 `4.50 GiB` MHA KV；32K 极端 30 轮尾端突发需 GQA (`7.50`/`5.63 GiB`)、限深或卸载 |
+| **等效逻辑计算深度** | 固定 61 层 | 固定 96–128 层 | **物理 16 层 × 循环 1–30 步（等效 16–480 层；紧凑版 8×30=240 层）** | `[原型实测]` | 支持第 1 步即停机早退；同离散停机/路由决定下批早退、满轮逻辑冻结与真 K/V 增量解码实数恒等（非并列区实测差 $< 10^{-6}$） |
 | **主干序列时间步压缩比** | 1.0×（逐 Token 等算力） | 1.0×（逐 Token 等算力） | **5.0×–10.0×**（STE 硬边界耦合目标控制） | `[设计目标]` / `[原型实测]` | 损失直接约束硬边界发射率 `b_ste`，分别统计闭合块均长与末尾未闭合余量 |
-| **日常单 Token 等效算力** | ~74 GFLOPs/token | ~220 GFLOPs/token | **9.71–13.13 GFLOPs/token**（前提：8× 压缩、平均 3 轮活跃循环且无尾端深轮突发补齐、真 K/V 增量执行 + 步调制表预计算复用；极端尾端 30 轮突发纯 K/V 补齐附加 $\le 8.15$ GFLOPs/token） | `[理论推算]` | 局部栈 1.29B–1.5B 逐 Token 执行 + 循环层组 9.44B–13.5B 按活跃概念摊销（`project_kv` 跳过补齐位 Q 投影） |
-| **32K 上下文全局 KV-Cache (BF16)** | ~2.2–10 GB (MLA/GQA) | ~16.4 GB (GQA-8) | **单套 1.50 GiB (16L; 0.50 GiB 8L)**；逐轮 K/V 精确为 $4 L_{\text{core}} d \sum_k L_k$：**均匀/前重 3 轮 4.50 GiB (1.50 GiB 8L)**，极端尾端 30 轮上界 **45.00 GiB (15.00 GiB 8L)** + **15.94 MiB 局部滑窗 K/V** | `[理论推算]` / `[原型实测]` | $L_k = \max\{i \mid N_i \ge k\}$ 为第 $k$ 轮缓存右边界；`IncrementalLoopKVCache` 预分配/分页原地写入消除逐步 `torch.cat` 复制 |
+| **日常单 Token 矩阵算力估算** | ~74 GFLOPs/token | ~220 GFLOPs/token | **9.71–13.13 GFLOPs/token**（活跃矩阵乘口径：8× 压缩、平均 3 轮、真 K/V 增量 + 跨请求缓存 `step_mlp`；极端尾端 30 轮突发纯 K/V 补齐附加 $\approx 8.15$、严格 `< 8.16` GFLOPs/token） | `[理论推算]` | 局部栈 1.29B–1.5B 逐 Token 执行 + 循环层组 9.44B–13.5B 按活跃概念摊销（详见第 4 章 3.1 节非矩阵分项与缓存边界） |
+| **32K 上下文全局 KV-Cache (BF16)** | ~2.2–10 GB (MLA/GQA) | ~16.4 GB (GQA-8) | **单套 1.50 GiB (16L; 0.50 GiB 8L)**；逐轮按需分页 $4 L_{\text{core}} d \sum_k L_k$：**均匀/前重 3 轮逻辑与预留均 4.50 GiB (1.50 GiB 8L)**，极端尾端 30 轮 MHA 上界 **45.00 GiB (GQA-8KV 7.50 GiB / 6KV 5.63 GiB; 8L 15.00 GiB)** + **15.94 MiB 局部滑窗 K/V** | `[理论推算]` / `[原型实测]` | $L_k = \max\{i \mid N_i \ge k\}$；`IncrementalLoopKVCache` 按轮次按需分页原地写入、跨调用校验权重代次并屏蔽历史填充位 |
 
 ---
 
@@ -80,8 +80,8 @@ flowchart TB
 - [`src/dmlc/memory.py`](src/dmlc/memory.py)：`ProductKeyExternalMemory` 与 `EntitySlotRegistry` —— 实现 $O(\sqrt{N})$ 双子空间精确 Top-$k$ 检索（强制校验 `top_k0 >= min(top_k, sub_codebook_size)`）、重写 `_apply` 保障 `offload_values_to_cpu=True` 时主机内存值表跨 `model.to(device)` 常驻 CPU、支持 `sparse=True` 行稀疏梯度与 `step_sparse_value_bank` 原地稀疏更新、独立实体到槽位确定性映射、子键分解寻址交叉熵监督，以及零梯度事实热替换 `hot_swap_slots`。
 - [`src/dmlc/recurrent_core.py`](src/dmlc/recurrent_core.py)：`LoopedReasoningCore` —— 实现输入锚定共享权重循环层、支持第 1 步早退的几何生存率停机门、已停机位置跨后续循环步与 `out_norm` 严格状态冻结、仅打包未停机活跃位置查询外部记忆、逐概念增量推理 `forward_incremental`，以及 `expected_steps` / `executed_steps` / `active_concept_steps` / `memory_query_count` 分离统计。
 - [`src/dmlc/concept_chunker.py`](src/dmlc/concept_chunker.py)：`EntropyDynamicChunker`、`ConceptSpanPooler`、`LatentWorldPredictor` 与 `SymbolicResidualDecoder` —— 实现零因果泄漏动态熵分块、STE 硬边界发射率暴露、$O(B \cdot T \cdot d)$ `scatter_reduce_` 分段注意力池化、$O(T \cdot W)$ 分块局部滑窗 SDPA 注意力与 `forward_step` 环形缓存解码，以及闭合块均长 / 尾部余量 / 主干等效压缩比完整分解统计。
-- [`src/dmlc/losses.py`](src/dmlc/losses.py)：`DMLCCompositeLoss`（默认参数与 `BeyondMoEConfig` 严格对齐并提供 `from_config`）、`CounterfactualFactPerturber`（异属性样本配对与同属性跳过、$O(\sqrt{N})$ 子键寻址监督、防非目标概率洗牌欺骗的 Top-1 目标翻转边际 + 对数几率偏移损失）、以及全部带严格有效概念掩码零填充污染保护的 `VICRegLoss`、`PonderKLRegularizer` 与 `ConditionalFlowMatchingLoss`。
-- [`src/dmlc/model.py`](src/dmlc/model.py)：`BeyondMoEModel` 与 `BeyondMoEConfig` —— 端到端整合四大支柱、`dense_parameters()` 稠密/稀疏优化器参数分离、EMA 目标网络更新与 CLI 自检入口（`python3 -m dmlc`）。
+- [`src/dmlc/losses.py`](src/dmlc/losses.py)：`DMLCCompositeLoss`（默认参数与 `BeyondMoEConfig` 严格对齐并提供 `from_config`）、`CounterfactualFactPerturber`（异属性样本配对与同属性跳过、$O(\sqrt{N})$ 子键寻址监督及双分支/单分支显式复用接口、防非目标概率洗牌欺骗的 Top-1 目标翻转边际 + 对数几率偏移损失、隔离 `autocast` 权重缓存的无梯度命中评测与吞参包装器语义校验）、以及全部带严格有效概念掩码零填充污染保护的 `VICRegLoss`、`PonderKLRegularizer` 与 `ConditionalFlowMatchingLoss`。
+- [`src/dmlc/model.py`](src/dmlc/model.py)：`BeyondMoEModel`、`BeyondMoEConfig`、`DMLCDataParallelAdapter`（配合 `aggregate_parallel_outputs` 支持多副本变长概念汇集）与 `DMLCJointDDPModule`（单入口统一复合损失与反事实损失的 DDP 训练包装器）—— 端到端整合四大支柱、`dense_parameters()` 稠密/稀疏优化器参数分离、EMA 目标网络更新与 CLI 自检入口（`python3 -m dmlc`）。
 - [`tests/test_architecture.py`](tests/test_architecture.py)：完整的单元与集成回归测试套件（覆盖全部架构不变量、边界退化输入、反事实未命中寻址与冻结主干端到端事实热替换翻转验证、早退状态冻结零偏差断言、滑窗分块因果等价性、`meta` 设备 15B/3.4B 参数账本复核及全参数有限梯度验证）。
 
 ---

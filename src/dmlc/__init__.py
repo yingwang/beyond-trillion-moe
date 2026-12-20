@@ -24,7 +24,13 @@ from .losses import (
     VICRegLoss,
     evaluate_pre_answer_hit_rate,
 )
-from .model import BeyondMoEConfig, BeyondMoEModel
+from .model import (
+    BeyondMoEConfig,
+    BeyondMoEModel,
+    DMLCDataParallelAdapter,
+    DMLCJointDDPModule,
+    aggregate_parallel_outputs,
+)
 
 __all__ = [
     "ProductKeyExternalMemory",
@@ -49,4 +55,7 @@ __all__ = [
     "evaluate_pre_answer_hit_rate",
     "BeyondMoEConfig",
     "BeyondMoEModel",
+    "DMLCDataParallelAdapter",
+    "DMLCJointDDPModule",
+    "aggregate_parallel_outputs",
 ]
