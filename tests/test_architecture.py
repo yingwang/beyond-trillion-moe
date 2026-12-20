@@ -11,6 +11,7 @@ from dmlc import (
     CounterfactualFactPerturber,
     DMLCCompositeLoss,
     EntitySlotRegistry,
+    IncrementalLoopKVCache,
     LoopedReasoningCore,
     PonderKLRegularizer,
     ProductKeyExternalMemory,
@@ -1128,27 +1129,62 @@ def test_r2_p2_4_incremental_true_kv_cache_projection_count_and_step_mlp_reuse()
         h_qkv.remove()
         h_mlp.remove()
 
-    # Also verify mixed early-exit backfill: earlier concept halts at loop 1, later concept runs deeper
+    # Also verify mixed early-exit backfill: earlier concepts halt at loop 1, later concepts run deeper
     core6 = LoopedReasoningCore(
         d_model=64, num_heads=4, num_core_layers=2, max_loops=6, halt_eps=0.08, external_memory=mem
     ).eval()
-    core6.halt_head.bias.data.fill_(1.6)
     z_mixed = torch.randn(2, 8, 64)
-    mixed_qkv_pos = []
+    mixed_depths = [1, 1, 1, 4, 1, 1, 2, 6]
+    inc_sched = iter(
+        8.0 if k == n else -8.0
+        for n in mixed_depths
+        for k in range(1, min(n, 5) + 1)
+    )
+    mixed_qkv_pos: list[int] = []
+    mixed_kv_pos: list[int] = []
+    h_inc_halt = core6.halt_head.register_forward_hook(
+        lambda m, a, o: torch.full_like(o, next(inc_sched))
+    )
     h_mixed = core6.layers[0].attn.qkv.register_forward_pre_hook(
         lambda m, a: mixed_qkv_pos.append(int(a[0].size(1)))
+    )
+    orig_proj_kv = core6.layers[0].attn.project_kv
+
+    def wrapped_proj_kv(x_bf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mixed_kv_pos.append(int(x_bf.size(1)))
+        return orig_proj_kv(x_bf)
+
+    core6.layers[0].attn.project_kv = wrapped_proj_kv  # type: ignore[method-assign]
+    try:
+        with torch.no_grad():
+            out_inc_mixed = core6.forward_incremental(z_mixed)
+    finally:
+        h_mixed.remove()
+        h_inc_halt.remove()
+        core6.layers[0].attn.project_kv = orig_proj_kv  # type: ignore[method-assign]
+
+    batch_step_it = iter(range(1, 6))
+    depth_tensor = torch.tensor(mixed_depths, dtype=torch.long).view(1, 8, 1)
+    h_batch_halt = core6.halt_head.register_forward_hook(
+        lambda m, a, o: torch.where(
+            depth_tensor == next(batch_step_it),
+            torch.full_like(o, 8.0),
+            torch.full_like(o, -8.0),
+        )
     )
     try:
         with torch.no_grad():
             out_batch = core6(z_mixed, allow_early_exit=True)
-            mixed_qkv_pos.clear()
-            out_inc_mixed = core6.forward_incremental(z_mixed)
     finally:
-        h_mixed.remove()
+        h_batch_halt.remove()
 
-    assert sum(mixed_qkv_pos) <= z_mixed.size(1) * out_inc_mixed.executed_steps
+    assert out_inc_mixed.backfill_kv_positions > 0
+    assert sum(mixed_kv_pos) == out_inc_mixed.backfill_kv_positions
+    assert sum(mixed_qkv_pos) == out_inc_mixed.q_projected_positions == sum(mixed_depths)
+    assert out_inc_mixed.per_step_cache_lengths == out_batch.per_step_cache_lengths == [8, 8, 8, 8, 8, 8]
+    assert out_inc_mixed.total_kv_cache_positions == out_batch.total_kv_cache_positions == 48
     assert (out_batch.latent_out - out_inc_mixed.latent_out).abs().amax().item() < 5e-6
-    assert out_batch.memory_query_count == out_inc_mixed.memory_query_count
+    assert out_batch.memory_query_count == out_inc_mixed.memory_query_count == 2 * sum(mixed_depths)
 
 
 def test_r2_p5_multiseed_strict_pre_answer_hot_swap_stability() -> None:
@@ -1282,3 +1318,402 @@ def test_r2_p5_multiseed_strict_pre_answer_hot_swap_stability() -> None:
     assert total_cond_flips == 40
     assert total_cond_invariance == 120
     assert full_pass_seeds == 10
+
+
+def test_r3_p1_wrapper_causal_pre_answer_mask_and_metric_boundaries() -> None:
+    """R3-P1: DataParallel / *args,**kwargs wrappers enforce pre-answer mask and separate metric boundaries."""
+    import pytest
+
+    torch.manual_seed(42)
+    cfg = BeyondMoEConfig(
+        vocab_size=32,
+        d_local=32,
+        d_model=48,
+        local_enc_layers=1,
+        local_dec_layers=1,
+        symbolic_window_size=2,
+        min_chunk_len=2,
+        max_chunk_len=2,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=2,
+        mem_heads=1,
+        mem_d_query=24,
+        mem_d_value=32,
+        sub_codebook_size=8,
+        mem_top_k0=4,
+        mem_top_k=2,
+    )
+    m = BeyondMoEModel(cfg).eval()
+
+    class KwargsPassThroughWrapper(nn.Module):
+        def __init__(self, module: nn.Module) -> None:
+            super().__init__()
+            self.module = module
+
+        def forward(self, *inputs: object, **kwargs: object) -> object:
+            return self.module(*inputs, **kwargs)
+
+    class IncompatibleNoKwargsWrapper(nn.Module):
+        def __init__(self, module: nn.Module) -> None:
+            super().__init__()
+            self.module = module
+
+        def forward(self, input_ids: torch.Tensor) -> object:
+            return self.module(input_ids)
+
+    x = torch.tensor([[4, 10, 11, 12, 20, 0], [5, 13, 11, 12, 21, 0]], dtype=torch.long)
+
+    # 1. Target at position 0 (first concept closes at pos >= 1): true pre-answer hits MUST be 0
+    full_unmasked = m(x)
+    post_slots_p0 = full_unmasked["retrieved_indices"][:, -1, 0, :1].detach().clone()
+    p0 = torch.zeros(2, dtype=torch.long)
+    cf = CounterfactualFactPerturber(cfg.vocab_size, cfg.mem_d_value)
+
+    for wrapped in (m, nn.DataParallel(m), KwargsPassThroughWrapper(m)):
+        m.zero_grad(set_to_none=True)
+        stats = evaluate_pre_answer_hit_rate(wrapped, x, p0, post_slots_p0)
+        assert stats["pre_answer_natural_hit_rate"] == 0.0
+        assert int(stats["pre_answer_concept_mask"].sum().item()) == 0
+
+        cf_out = cf(wrapped, x, p0, post_slots_p0, randomize_derangement=False)
+        assert cf_out.pre_answer_natural_hit_rate == 0.0
+        assert cf_out.addressing_loss.item() == 0.0
+        cf_out.addressing_loss.backward()
+        grad = m.external_memory.sub_keys_1.grad
+        assert grad is None or grad.norm().item() == 0.0
+
+    # 2. Target at position 3 vs truncated prefix x[:, :4]: wrappers must match direct & prefix
+    p3 = torch.full((2,), 3, dtype=torch.long)
+    post_slots_p3 = full_unmasked["retrieved_indices"][:, -1, 0, :2].detach().clone()
+    prefix_stats = evaluate_pre_answer_hit_rate(m, x[:, :4], p3, post_slots_p3, allow_early_exit=False)
+
+    m.zero_grad(set_to_none=True)
+    direct_cf = cf(m, x, p3, post_slots_p3, randomize_derangement=False)
+    direct_cf.addressing_loss.backward()
+    assert m.external_memory.sub_keys_1.grad is not None
+    direct_grad = m.external_memory.sub_keys_1.grad.detach().clone()
+
+    for wrapped in (nn.DataParallel(m), KwargsPassThroughWrapper(m)):
+        w_stats = evaluate_pre_answer_hit_rate(
+            wrapped, x, p3, post_slots_p3, allow_early_exit=False
+        )
+        assert w_stats["pre_answer_natural_hit_rate"] == prefix_stats["pre_answer_natural_hit_rate"]
+        assert torch.equal(w_stats["mem_natural_hit_mask"], prefix_stats["mem_natural_hit_mask"])
+
+        m.zero_grad(set_to_none=True)
+        w_cf = cf(wrapped, x, p3, post_slots_p3, randomize_derangement=False)
+        assert abs(w_cf.addressing_loss.item() - direct_cf.addressing_loss.item()) < 1e-6
+        assert w_cf.pre_answer_natural_hit_rate == direct_cf.pre_answer_natural_hit_rate
+        w_cf.addressing_loss.backward()
+        assert m.external_memory.sub_keys_1.grad is not None
+        assert (m.external_memory.sub_keys_1.grad - direct_grad).abs().amax().item() < 1e-6
+
+    # Incompatible wrapper without fact_target_positions or **kwargs must fail loudly
+    bad_wrapped = IncompatibleNoKwargsWrapper(m)
+    with pytest.raises(TypeError):
+        evaluate_pre_answer_hit_rate(bad_wrapped, x, p3, post_slots_p3)
+    with pytest.raises(TypeError):
+        cf(bad_wrapped, x, p3, post_slots_p3)
+
+    # 3. Metric boundary separation: slot_overrides must NOT populate pre_answer_natural_hit_rate
+    x1 = x[:1, :4]
+    p1 = torch.tensor([3], dtype=torch.long)
+    pre_hit_slot = m(x1)["retrieved_indices"][:, 0, 0, :1].detach().clone()
+    v_ov = torch.randn(1, 1, cfg.mem_d_value, generator=torch.Generator().manual_seed(11))
+
+    unassisted_eval = m.evaluate_pre_answer_hit_rate(x1, p1, pre_hit_slot)
+    unassisted_fwd = m(x1, slot_overrides=None, target_slots=pre_hit_slot, fact_target_positions=p1)
+    assisted_fwd = m(
+        x1, slot_overrides=(pre_hit_slot, v_ov), target_slots=pre_hit_slot, fact_target_positions=p1
+    )
+    assert unassisted_eval["pre_answer_natural_hit_rate"] == 1.0
+    assert unassisted_fwd["pre_answer_natural_hit_rate"] == 1.0
+    assert unassisted_fwd["override_assisted_hit_rate"] is None
+    assert assisted_fwd["pre_answer_natural_hit_rate"] is None
+    assert assisted_fwd["override_assisted_hit_rate"] is not None
+
+    # 4. Homogeneous-attribute batch (valid_pair_count == 0) still evaluates true pre-answer hit rate
+    x_homog = torch.tensor([[4, 10, 11, 12, 20, 0], [4, 10, 11, 12, 20, 0]], dtype=torch.long)
+    homog_slots = pre_hit_slot.expand(2, 1).contiguous()
+    homog_cf = cf(m, x_homog, p3, homog_slots, randomize_derangement=False)
+    assert homog_cf.valid_pair_count == 0
+    assert homog_cf.hit_eval_sample_count == 2
+    assert homog_cf.pre_answer_natural_hit_rate == 1.0
+
+
+def test_r3_p2_position_dependent_kv_cache_schedules_and_streaming_persistence() -> None:
+    """R3-P2: Exact position-dependent L_k cache counts, K/V-only backfill, and persistent streaming cache."""
+    import pytest
+
+    torch.manual_seed(12)
+    mem = ProductKeyExternalMemory(
+        d_model=32,
+        d_query=16,
+        d_value=16,
+        num_heads=1,
+        sub_codebook_size=16,
+        top_k0=4,
+        top_k=2,
+    )
+    core = LoopedReasoningCore(
+        d_model=32,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=30,
+        halt_eps=0.08,
+        external_memory=mem,
+    ).eval()
+    z = torch.randn(1, 28, 32)
+
+    expected_schedules = [
+        ([3] * 28, 84, 84, 0, [28] * 3),
+        ([30] + [2] * 27, 84, 84, 0, [28, 28] + [1] * 28),
+        ([2] * 27 + [30], 84, 840, 756, [28] * 30),
+    ]
+
+    for depths, exp_q, exp_total_kv, exp_backfill, exp_lens in expected_schedules:
+        v_it = iter(
+            8.0 if k == n else -8.0
+            for n in depths
+            for k in range(1, min(n, 29) + 1)
+        )
+        qkv_positions: list[int] = []
+        kv_backfill_positions: list[int] = []
+        h_halt = core.halt_head.register_forward_hook(
+            lambda m, a, o: torch.full_like(o, next(v_it))
+        )
+        h_qkv = core.layers[0].attn.qkv.register_forward_pre_hook(
+            lambda m, a: qkv_positions.append(int(a[0].shape[1]))
+        )
+        orig_proj_kv = core.layers[0].attn.project_kv
+
+        def wrapped_proj_kv(x_bf: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            kv_backfill_positions.append(int(x_bf.shape[1]))
+            return orig_proj_kv(x_bf)
+
+        core.layers[0].attn.project_kv = wrapped_proj_kv  # type: ignore[method-assign]
+        try:
+            inc = core.forward_incremental(z)
+        finally:
+            h_qkv.remove()
+            h_halt.remove()
+            core.layers[0].attn.project_kv = orig_proj_kv  # type: ignore[method-assign]
+
+        step_it = iter(range(1, 30))
+        depth_t = torch.tensor(depths, dtype=torch.long).view(1, 28, 1)
+        h_batch = core.halt_head.register_forward_hook(
+            lambda m, a, o: torch.where(
+                depth_t == next(step_it),
+                torch.full_like(o, 8.0),
+                torch.full_like(o, -8.0),
+            )
+        )
+        try:
+            with torch.no_grad():
+                batch = core(z)
+        finally:
+            h_batch.remove()
+
+        assert inc.memory_query_count == exp_q
+        assert inc.q_projected_positions == batch.q_projected_positions == exp_q
+        assert sum(qkv_positions) == exp_q
+        assert sum(kv_backfill_positions) == exp_backfill
+        assert inc.backfill_kv_positions == batch.backfill_kv_positions == exp_backfill
+        assert inc.total_kv_cache_positions == batch.total_kv_cache_positions == exp_total_kv
+        assert inc.per_step_cache_lengths == batch.per_step_cache_lengths == exp_lens
+        assert (inc.latent_out - batch.latent_out).abs().amax().item() < 5e-6
+
+    # Multi-call persistent streaming equivalence with small page_size=8 (exercises paging growth)
+    tail_depths = [2] * 27 + [30]
+    stream_cache: IncrementalLoopKVCache = core.create_incremental_cache(page_size=8)
+    v_stream = iter(
+        8.0 if k == n else -8.0
+        for n in tail_depths
+        for k in range(1, min(n, 29) + 1)
+    )
+    h_stream = core.halt_head.register_forward_hook(
+        lambda m, a, o: torch.full_like(o, next(v_stream))
+    )
+    try:
+        s1 = core.forward_incremental(z[:, :9], cache=stream_cache)
+        s2 = core.forward_incremental(z[:, 9:19], cache=stream_cache)
+        s3 = core.forward_incremental(z[:, 19:28], cache=stream_cache)
+    finally:
+        h_stream.remove()
+
+    stream_lat = torch.cat([s1.latent_out, s2.latent_out, s3.latent_out], dim=1)
+    assert s3.cache is stream_cache
+    assert stream_cache.total_concepts == 28
+    assert s3.total_kv_cache_positions == 840
+    assert s3.backfill_kv_positions == 756
+    assert s3.q_projected_positions == 84
+    assert (stream_lat - inc.latent_out).abs().amax().item() < 1e-6
+
+    with pytest.raises(ValueError):
+        core.forward_incremental(torch.randn(2, 1, 32), cache=stream_cache)
+
+
+def test_r3_p3_inference_mode_construction_and_zero_closed_concept_backward() -> None:
+    """R3-P3: Model construction inside torch.inference_mode() and zero-closed-concept addressing backward."""
+    # 1. Construction and incremental inference entirely inside torch.inference_mode()
+    with torch.inference_mode():
+        core_inf = LoopedReasoningCore(d_model=64, num_heads=4, num_core_layers=1, max_loops=3).eval()
+        z_inf = torch.randn(1, 3, 64)
+        out_inf_1 = core_inf.forward_incremental(z_inf)
+        out_inf_2 = core_inf.forward_incremental(z_inf)
+        assert torch.equal(out_inf_1.latent_out, out_inf_2.latent_out)
+
+        # In-place mutation of inference-tensor parameter must not serve stale cached table
+        core_inf.step_mlp[-1].bias.add_(0.5)  # type: ignore[union-attr]
+        out_inf_mut = core_inf.forward_incremental(z_inf)
+        assert not torch.allclose(out_inf_1.latent_out, out_inf_mut.latent_out)
+
+    # load_state_dict outside inference_mode invalidates _cached_step_mods cleanly
+    core_std = LoopedReasoningCore(d_model=64, num_heads=4, num_core_layers=1, max_loops=3).eval()
+    z_std = torch.randn(1, 3, 64)
+    out_std_1 = core_std.forward_incremental(z_std)
+    assert core_std._cached_step_mods is not None
+    modified_sd = {k: v.clone() for k, v in core_std.state_dict().items()}
+    modified_sd["step_mlp.2.bias"] = modified_sd["step_mlp.2.bias"] + 0.75
+    core_std.load_state_dict(modified_sd)
+    assert core_std._cached_step_mods is None
+    out_std_2 = core_std.forward_incremental(z_std)
+    assert not torch.allclose(out_std_1.latent_out, out_std_2.latent_out)
+
+    # 2. Zero closed-concept batch (1-token input) standalone mem_addressing_loss.backward()
+    torch.manual_seed(42)
+    cfg = BeyondMoEConfig(
+        vocab_size=32,
+        d_local=32,
+        d_model=48,
+        local_enc_layers=1,
+        local_dec_layers=1,
+        symbolic_window_size=2,
+        min_chunk_len=2,
+        max_chunk_len=2,
+        num_heads=4,
+        num_core_layers=1,
+        max_loops=2,
+        mem_heads=1,
+        mem_d_query=24,
+        mem_d_value=32,
+        sub_codebook_size=8,
+        mem_top_k0=4,
+        mem_top_k=2,
+    )
+    m = BeyondMoEModel(cfg).train()
+    x_short = torch.tensor([[4], [5]], dtype=torch.long)
+    p0 = torch.zeros(2, dtype=torch.long)
+    slots = torch.tensor([[27], [19]], dtype=torch.long)
+
+    out_short = m(x_short, target_slots=slots, fact_target_positions=p0)
+    assert int(out_short["concept_valid_mask"].sum().item()) == 0
+    addr_loss = out_short["mem_addressing_loss"]
+    assert addr_loss is not None and addr_loss.requires_grad
+    assert addr_loss.item() == 0.0
+    addr_loss.backward()
+    for p in m.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+            assert p.grad.abs().amax().item() == 0.0
+
+
+def test_r3_p4_seed29_stability_and_held_out_unseen_pairing_hot_swap() -> None:
+    """R3-P4: Seed 29 high-LR late-step stability and held-out unseen entity-attribute pairing generalization."""
+
+    def run_hot_swap_trajectory(
+        seed: int, lr: float, held_out: bool
+    ) -> dict[int, tuple[int, int, int, int]]:
+        torch.manual_seed(seed)
+        cfg = BeyondMoEConfig(
+            vocab_size=32,
+            d_local=32,
+            d_model=48,
+            local_enc_layers=1,
+            local_dec_layers=1,
+            symbolic_window_size=2,
+            min_chunk_len=2,
+            max_chunk_len=2,
+            num_heads=4,
+            num_core_layers=1,
+            max_loops=2,
+            mem_heads=1,
+            mem_d_query=24,
+            mem_d_value=32,
+            sub_codebook_size=8,
+            mem_top_k0=4,
+            mem_top_k=2,
+        )
+        m = BeyondMoEModel(cfg)
+        e = torch.arange(4, 8)
+        a = torch.arange(20, 24)
+        prefix = torch.stack([e, e * 0 + 10, e * 0 + 11, e * 0 + 12], dim=1)
+        slots = EntitySlotRegistry(64).lookup(e)
+        target_pos = torch.full((4,), 3, dtype=torch.long)
+        enc = nn.Embedding(32, 32)
+        nn.init.orthogonal_(enc.weight)
+        opt = torch.optim.AdamW([*m.parameters(), *enc.parameters()], lr=lr)
+        bank = m.external_memory
+        forbidden = torch.tensor([2, 3, 0, 1])
+        metrics_by_step: dict[int, tuple[int, int, int, int]] = {}
+
+        for step in range(1, 241):
+            perm = torch.randperm(4)
+            while held_out and bool((perm == forbidden).any().item()):
+                perm = torch.randperm(4)
+            y = a[perm]
+            seq = torch.cat(
+                [prefix, y[:, None], torch.zeros(4, 1, dtype=torch.long)], dim=1
+            )
+            out = m(
+                seq,
+                slot_overrides=(slots, enc(y)[:, None]),
+                target_slots=slots,
+                fact_target_positions=target_pos,
+                allow_early_exit=False,
+            )
+            ce = torch.nn.functional.cross_entropy(out["logits"][:, 3], y)
+            opt.zero_grad()
+            (ce + 0.5 * out["mem_addressing_loss"]).backward()
+            opt.step()
+
+            if step % 80 != 0:
+                continue
+            m.eval()
+            with torch.no_grad():
+                saved = bank.value_bank.weight.clone()
+                base = enc(a)
+                bank.hot_swap_slots(slots[:, 0], base)
+                res = m(prefix, target_slots=slots, allow_early_exit=False)
+                ok = res["logits"][:, 3].argmax(-1) == a
+                hits = int(res["mem_natural_hit_mask"].sum().item())
+                base_ok = int(ok.sum().item())
+                flips = 0
+                kept = 0
+                for i in range(4):
+                    j = (i + 2) % 4
+                    bank.hot_swap_slots(slots[:, 0], base)
+                    bank.hot_swap_slots(slots[i], base[j : j + 1])
+                    pred = m(prefix, allow_early_exit=False)["logits"][:, 3].argmax(-1)
+                    flips += int((ok[i] & (pred[i] == a[j])).item())
+                    kept += int((ok & (pred == a) & (torch.arange(4) != i)).sum().item())
+                metrics_by_step[step] = (hits, base_ok, flips, kept)
+                bank.value_bank.weight.copy_(saved)
+            m.train()
+        return metrics_by_step
+
+    # 1. Seed 29 (previously diverging at step 160/240 under lr=0.015) now converges cleanly
+    s29_high_lr = run_hot_swap_trajectory(seed=29, lr=0.015, held_out=False)
+    assert s29_high_lr[160] == (4, 4, 4, 12)
+    assert s29_high_lr[240] == (4, 4, 4, 12)
+
+    s29_mod_lr = run_hot_swap_trajectory(seed=29, lr=0.0075, held_out=False)
+    for st in (80, 160, 240):
+        assert s29_mod_lr[st] == (4, 4, 4, 12)
+
+    # 2. Held-out unseen entity-attribute pairings (4->22, 5->23, 6->20, 7->21 never seen in training)
+    for held_seed in range(5):
+        held_metrics = run_hot_swap_trajectory(seed=held_seed, lr=0.0075, held_out=True)
+        for st in (80, 160, 240):
+            assert held_metrics[st] == (4, 4, 4, 12)

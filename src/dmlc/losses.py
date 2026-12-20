@@ -16,6 +16,65 @@ from .concept_chunker import LatentWorldPredictor, build_pre_answer_concept_mask
 from .memory import EntitySlotRegistry
 
 
+def _unwrap_model(model: nn.Module) -> nn.Module:
+    """Unwrap DataParallel / DistributedDataParallel / wrapper .module chains."""
+    cur: Any = model
+    seen: set[int] = set()
+    while hasattr(cur, "module") and isinstance(getattr(cur, "module"), nn.Module):
+        if id(cur) in seen:
+            break
+        seen.add(id(cur))
+        cur = cur.module
+    return cur
+
+
+def _accepts_keyword(fn: Any, name: str) -> Tuple[bool, bool]:
+    """Return (has_explicit_kwarg, has_var_keyword) for callable fn."""
+    sig = inspect.signature(fn)
+    has_explicit = name in sig.parameters
+    has_varkw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    return has_explicit, has_varkw
+
+
+def _build_causal_forward_kwargs(
+    model: nn.Module,
+    fact_target_positions: torch.Tensor,
+    allow_early_exit: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Build causal keyword args across direct models and **kwargs wrappers.
+
+    Forwards fact_target_positions (and allow_early_exit when specified) whenever
+    the outer callable and any unwrapped .module accept them explicitly or via
+    **kwargs. Raises TypeError instead of silently dropping fact_target_positions
+    when a model or wrapper signature cannot propagate the pre-answer causal mask.
+    """
+    outer_fn = model.forward if hasattr(model, "forward") else model
+    base_model = _unwrap_model(model)
+    base_fn = base_model.forward if hasattr(base_model, "forward") else base_model
+
+    outer_pos, outer_varkw = _accepts_keyword(outer_fn, "fact_target_positions")
+    base_pos, base_varkw = _accepts_keyword(base_fn, "fact_target_positions")
+    if not ((outer_pos or outer_varkw) and (base_pos or base_varkw)):
+        raise TypeError(
+            "model.forward must accept 'fact_target_positions' (directly or via "
+            "**kwargs) to prevent post-answer causal leakage."
+        )
+
+    kwargs: Dict[str, Any] = {"fact_target_positions": fact_target_positions}
+    if allow_early_exit is not None:
+        outer_ee, _ = _accepts_keyword(outer_fn, "allow_early_exit")
+        base_ee, _ = _accepts_keyword(base_fn, "allow_early_exit")
+        if not ((outer_ee or outer_varkw) and (base_ee or base_varkw)):
+            raise TypeError(
+                "model.forward must accept 'allow_early_exit' (directly or via "
+                "**kwargs) when allow_early_exit is specified."
+            )
+        kwargs["allow_early_exit"] = allow_early_exit
+    return kwargs
+
+
 @torch.no_grad()
 def evaluate_pre_answer_hit_rate(
     model: nn.Module,
@@ -30,22 +89,23 @@ def evaluate_pre_answer_hit_rate(
     contamination: only concepts causally closed at or before fact_target_positions[b]
     (identically matching prefix input_ids[b, :fact_target_positions[b] + 1]) count.
     """
-    sig = inspect.signature(model.forward)
     kwargs: Dict[str, Any] = {
         "slot_overrides": None,
         "target_slots": target_slots,
+        **_build_causal_forward_kwargs(
+            model,
+            fact_target_positions=fact_target_positions,
+            allow_early_exit=allow_early_exit,
+        ),
     }
-    if "fact_target_positions" in sig.parameters:
-        kwargs["fact_target_positions"] = fact_target_positions
-    if allow_early_exit is not None and "allow_early_exit" in sig.parameters:
-        kwargs["allow_early_exit"] = allow_early_exit
 
     out = model(input_ids, **kwargs)
     hit_mask = out.get("mem_natural_hit_mask")
+    fallback_rate = out.get("pre_answer_natural_hit_rate")
     hit_rate = (
         float(hit_mask.float().mean().item())
         if (hit_mask is not None and hit_mask.numel() > 0)
-        else float(out.get("natural_hit_rate", 0.0))
+        else float(0.0 if fallback_rate is None else fallback_rate)
     )
     return {
         "pre_answer_natural_hit_rate": hit_rate,
@@ -216,6 +276,7 @@ class CounterfactualLossOutput:
     natural_hit_rate: float = 0.0
     pre_answer_natural_hit_rate: float = 0.0
     valid_pair_count: int = 0
+    hit_eval_sample_count: int = 0
 
 
 class CounterfactualFactPerturber(nn.Module):
@@ -340,15 +401,18 @@ class CounterfactualFactPerturber(nn.Module):
         answer_pos = target_pos + 1
         orig_fact_tokens = input_ids[batch_arange, answer_pos]  # [B]
 
+        base_model = _unwrap_model(model)
         if entity_slot_indices is None:
             registry = self.entity_slot_registry
             if registry is None:
-                ext_mem = getattr(model, "external_memory", None)
+                ext_mem = getattr(base_model, "external_memory", None)
                 num_slots = int(getattr(ext_mem, "num_slots", 256))
                 registry = EntitySlotRegistry(num_slots=num_slots, slots_per_entity=1)
             entity_slot_indices = registry.lookup_from_sequences(
                 input_ids, entity_positions=entity_positions
             )
+
+        pos_kw = _build_causal_forward_kwargs(model, fact_target_positions=target_pos)
 
         donors, changed_mask = self._select_distinct_donors(
             orig_fact_tokens, randomize=randomize_derangement
@@ -371,6 +435,19 @@ class CounterfactualFactPerturber(nn.Module):
 
         if valid_pair_count == 0:
             # All samples in batch share identical attribute; skip counterfactual flip/CE
+            # while still evaluating clean unassisted pre-answer natural hit rate.
+            if entity_slot_indices.numel() > 0:
+                eval_info = evaluate_pre_answer_hit_rate(
+                    model=model,
+                    input_ids=input_ids,
+                    fact_target_positions=target_pos,
+                    target_slots=entity_slot_indices,
+                )
+                homog_hit_rate = float(eval_info["pre_answer_natural_hit_rate"])
+                eval_samples = bsz
+            else:
+                homog_hit_rate = 0.0
+                eval_samples = 0
             return CounterfactualLossOutput(
                 total_cf_loss=zero_anchor,
                 permuted_ce_loss=zero_anchor,
@@ -378,17 +455,11 @@ class CounterfactualFactPerturber(nn.Module):
                 mean_kl_shift=zero_anchor.detach(),
                 addressing_loss=zero_anchor,
                 answer_flip_loss=zero_anchor,
-                natural_hit_rate=0.0,
-                pre_answer_natural_hit_rate=0.0,
+                natural_hit_rate=homog_hit_rate,
+                pre_answer_natural_hit_rate=homog_hit_rate,
                 valid_pair_count=0,
+                hit_eval_sample_count=eval_samples,
             )
-
-        fwd_params = inspect.signature(model.forward).parameters
-        pos_kw: Dict[str, Any] = (
-            {"fact_target_positions": target_pos}
-            if "fact_target_positions" in fwd_params
-            else {}
-        )
 
         base_out: Optional[Dict[str, Any]] = None
         if base_logits is None:
@@ -448,7 +519,11 @@ class CounterfactualFactPerturber(nn.Module):
         # reuse causal prefix-invariant concepts from base_out when available so no
         # multi-loop override contamination or post-answer concept hits leak in.
         with torch.no_grad():
-            reasoning_core = getattr(model, "reasoning_core", None)
+            reasoning_core = (
+                getattr(base_model, "reasoning_core", None)
+                if model is base_model
+                else None
+            )
             if (
                 reasoning_core is not None
                 and base_out is not None
@@ -500,6 +575,7 @@ class CounterfactualFactPerturber(nn.Module):
             natural_hit_rate=nat_hit_rate,
             pre_answer_natural_hit_rate=nat_hit_rate,
             valid_pair_count=valid_pair_count,
+            hit_eval_sample_count=bsz if entity_slot_indices.numel() > 0 else 0,
         )
 
 

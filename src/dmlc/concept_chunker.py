@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .memory import _cap_rms_last_dim
 from .recurrent_core import RMSNorm, SwiGLUFFN
 
 
@@ -178,7 +179,15 @@ class ConceptSpanPooler(nn.Module):
         c_max = int(chunk_counts.max().item()) if (bsz > 0 and seq_t > 0) else 0
 
         if seq_t == 0 or c_max == 0:
-            empty_z = torch.zeros(bsz, 1, self.d_model, device=device, dtype=dtype)
+            zero_grad_anchor = (
+                u.float().sum() * 0.0
+                + self.pool_score.weight.reshape(-1)[0].float() * 0.0
+                + self.up_proj.weight.reshape(-1)[0].float() * 0.0
+            ).to(dtype=dtype)
+            empty_z = (
+                torch.zeros(bsz, 1, self.d_model, device=device, dtype=dtype)
+                + zero_grad_anchor
+            )
             empty_mask = torch.zeros(bsz, 1, device=device, dtype=torch.bool)
             return empty_z, empty_mask, chunk_counts
 
@@ -476,8 +485,9 @@ class LatentWorldPredictor(nn.Module):
         )
 
     def predict_deterministic(self, context_h: torch.Tensor) -> torch.Tensor:
-        """Predict next-chunk concept Z_hat_{c+1} from recurrent context h_c."""
-        return context_h + self.det_mlp(self.det_norm(context_h))
+        """Predict next-chunk concept Z_hat_{c+1} from recurrent context h_c with bounded residual RMS."""
+        delta = _cap_rms_last_dim(self.det_mlp(self.det_norm(context_h)), max_rms=8.0)
+        return context_h + delta
 
     def predict_velocity(
         self, z_tau: torch.Tensor, tau: torch.Tensor, context_h: torch.Tensor

@@ -243,6 +243,8 @@ class BeyondMoEModel(nn.Module):
             else 0.0
         )
 
+        is_unassisted = slot_overrides is None
+
         return {
             "logits": logits,
             "local_logits": chunk_out.local_logits,
@@ -269,12 +271,21 @@ class BeyondMoEModel(nn.Module):
             "active_concept_steps": rec_out.active_concept_steps,
             "memory_query_count": rec_out.memory_query_count,
             "per_step_active_counts": rec_out.per_step_active_counts,
+            "per_step_cache_lengths": rec_out.per_step_cache_lengths,
+            "total_kv_cache_positions": rec_out.total_kv_cache_positions,
+            "backfill_kv_positions": rec_out.backfill_kv_positions,
+            "q_projected_positions": rec_out.q_projected_positions,
             "mem_balance_loss": rec_out.mem_balance_loss,
             "mem_addressing_loss": rec_out.mem_addressing_loss,
             "mem_natural_hit_mask": nat_hit_mask,
             "natural_hit_rate": nat_hit_rate,
             "pre_answer_natural_hit_rate": (
-                nat_hit_rate if fact_target_positions is not None else None
+                nat_hit_rate
+                if (fact_target_positions is not None and is_unassisted)
+                else None
+            ),
+            "override_assisted_hit_rate": (
+                nat_hit_rate if not is_unassisted else None
             ),
             "retrieved_indices": rec_out.last_retrieved_indices,
             "pred_next_z": pred_next_z,

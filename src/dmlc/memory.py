@@ -492,7 +492,11 @@ class ProductKeyExternalMemory(nn.Module):
 
         # Strict zero-valid guard: never query or backpropagate through padded concept rows
         if num_valid == 0:
-            zero_loss = hidden_states.sum() * 0.0
+            zero_loss = (
+                hidden_states.float().sum() * 0.0
+                + self.sub_keys_1.reshape(-1)[0].float() * 0.0
+                + self.sub_keys_2.reshape(-1)[0].float() * 0.0
+            ).to(dtype)
             empty_idx = torch.zeros(
                 bsz, seq_c, self.num_heads, self.top_k, dtype=torch.long, device=device
             )
